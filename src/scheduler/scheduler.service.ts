@@ -35,4 +35,25 @@ export class SchedulerService {
       }
     }
   }
+
+  /**
+   * Recovers trips whose matching loop died, e.g. when an API instance restarted mid-search.
+   * Restarts dispatch if nobody is running it; gives up on searches older than 15 minutes.
+   */
+  @Interval(20_000)
+  async recoverOrphanedSearches() {
+    if (!(await this.redis.set('lock:recover', '1', 'EX', 15, 'NX'))) return;
+    const searching = await this.db.select({ id: trips.id, requestedAt: trips.requestedAt }).from(trips)
+      .where(eq(trips.status, 'SEARCHING'));
+    for (const t of searching) {
+      if (await this.redis.exists(`dispatch:running:${t.id}`)) continue;
+      if (Date.now() - t.requestedAt.getTime() > 15 * 60_000) {
+        const done = await transition(this.db, t.id, ['SEARCHING'], 'NO_DRIVERS').catch(() => null);
+        if (done) await this.dispatch.broadcast(done);
+      } else {
+        this.log.warn(`Restarting dispatch for orphaned trip ${t.id}`);
+        this.dispatch.start(t.id);
+      }
+    }
+  }
 }

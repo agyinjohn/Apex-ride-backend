@@ -11,7 +11,7 @@ class VehicleDto {
   @IsString() @Length(2, 30) make: string;
   @IsString() @Length(1, 30) model: string;
   @IsString() @Length(2, 20) color: string;
-  @Matches(/^[A-Z]{1,3}\s?\d{1,4}-\d{2}$/i, { message: 'Plate format like GR 1234-24' }) plate: string;
+  @Matches(/^[A-Z0-9][A-Z0-9 -]{3,14}$/i, { message: 'Enter a valid number plate, e.g. GR 1234-24' }) plate: string;
   @IsIn(['ECONOMY', 'COMFORT', 'MOTO_DELIVERY', 'CAR_DELIVERY']) category: 'ECONOMY' | 'COMFORT' | 'MOTO_DELIVERY' | 'CAR_DELIVERY';
 }
 class LocationDto {
