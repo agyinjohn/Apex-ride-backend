@@ -12,7 +12,7 @@ import {
 } from '../db/schema';
 import { DispatchService } from '../dispatch/dispatch.service';
 import { MapsService } from '../maps/maps.service';
-import { LedgerService } from '../payments/ledger.service';
+import { driverMaxDebt, LedgerService } from '../payments/ledger.service';
 import { PricingService } from '../pricing/pricing.service';
 import { LocationService } from '../realtime/location.service';
 import { RealtimeService } from '../realtime/realtime.service';
@@ -243,7 +243,17 @@ export class TripsService {
     });
     await this.locations.clearActiveTrip(driverId);
     await this.dispatch.broadcast(t);
+    if (t.paymentMethod === 'CASH') await this.warnIfFeesPauseTrips(driverId, t.commission ?? 0);
     return this.views.view(t, 'DRIVER');
+  }
+
+  /** The cash trip that takes a driver over the fee limit pauses their offers: tell them once. */
+  private async warnIfFeesPauseTrips(driverId: string, commission: number) {
+    const balance = await this.ledger.walletBalance(driverId, 'DRIVER_WALLET');
+    if (balance < -driverMaxDebt() && balance + commission >= -driverMaxDebt()) {
+      this.dispatch.notifyDriver(driverId, 'Trips paused',
+        `You owe GH₵${(-balance / 100).toFixed(2)} in Apex fees. Pay in the app to keep getting trips.`, { type: 'fees' });
+    }
   }
 
   private async releaseDriver(driverId: string) {

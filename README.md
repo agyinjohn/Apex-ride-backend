@@ -188,7 +188,7 @@ The apps register their token with `POST /me/devices` after sign-in and remove i
 
 | Who | When |
 |---|---|
-| Driver | New trip request (expires with the offer), passenger or support cancelled, trip reassigned after losing contact, fee payment received |
+| Driver | New trip request (expires with the offer), passenger or support cancelled, trip reassigned after losing contact, trips paused because a cash trip took the fees owed over the limit, fee payment received |
 | Passenger | Driver assigned, driver arrived, parcel on its way, trip complete, finding another driver, scheduled ride starting, no drivers, support cancelled, wallet topped up |
 
 Each status change notifies once, even with several API instances. A driver who opens the app from an offer notification gets it from `GET /drivers/me/offer`.
