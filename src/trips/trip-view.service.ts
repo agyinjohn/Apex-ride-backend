@@ -3,6 +3,7 @@ import { asc, eq } from 'drizzle-orm';
 import { DB, Database } from '../db/db.module';
 import { LedgerService } from '../payments/ledger.service';
 import { Role, Trip, tripStops, trips, users, vehicles } from '../db/schema';
+import { ACTIVE_STATUSES } from './trip-state';
 
 const firstName = (n: string | null) => (n ?? '').split(' ')[0] || 'Apex user';
 const rating = (sum: number, count: number) => (count ? Math.round((sum / count) * 100) / 100 : null);
@@ -63,6 +64,11 @@ export class TripViewService {
       stops: stops.map((s) => ({ seq: s.seq, address: s.address, lat: s.lat, lng: s.lng, reachedAt: s.reachedAt })),
       distanceM: t.distanceM, durationS: t.durationS, polyline: t.polyline,
       ...(viewer === 'PASSENGER' ? { pickupPin: t.pickupPin } : {}),
+      // Deliveries: the driver needs the recipient's name and number; only the sender sees the drop-off code.
+      delivery: t.serviceType === 'DELIVERY' ? {
+        recipientName: t.recipientName, recipientPhone: viewer === 'DRIVER' && !ACTIVE_STATUSES.includes(t.status) ? null : t.recipientPhone,
+        note: t.deliveryNote, ...(viewer === 'PASSENGER' ? { dropoffPin: t.dropoffPin } : {}),
+      } : null,
       scheduledFor: t.scheduledFor, requestedAt: t.requestedAt, assignedAt: t.assignedAt, arrivedAt: t.arrivedAt,
       startedAt: t.startedAt, completedAt: t.completedAt, cancelledAt: t.cancelledAt, cancelledBy: t.cancelledBy, cancelReason: t.cancelReason,
       driver, passenger,

@@ -169,6 +169,11 @@ export const trips = pgTable('trips', {
   shareToken: text('share_token').unique(),
   shareExpiresAt: ts('share_expires_at'),
   pickupPin: text('pickup_pin').notNull(), // 4 digits the passenger gives the driver at pickup
+  // Deliveries: who receives the parcel, and the code they give the driver at drop-off.
+  recipientName: text('recipient_name'),
+  recipientPhone: text('recipient_phone'),
+  deliveryNote: text('delivery_note'), // what the parcel is, how to hand it over
+  dropoffPin: text('dropoff_pin'),
   version: integer('version').notNull().default(0), // optimistic concurrency for state changes
 }, (t) => [
   index('trips_passenger_idx').on(t.passengerId, t.requestedAt),

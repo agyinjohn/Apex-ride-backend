@@ -29,6 +29,13 @@
       "when": 1796572547104,
       "tag": "0003_momo_trips_and_payouts",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796575916529,
+      "tag": "0004_delivery_details",
+      "breakpoints": true
     }
   ]
 }

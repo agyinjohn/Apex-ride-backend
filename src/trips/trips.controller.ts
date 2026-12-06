@@ -4,15 +4,25 @@ import {
   ArrayMaxSize, IsArray, IsIn, IsInt, IsISO8601, IsLatitude, IsLongitude, IsOptional, IsString, IsUUID, Length,
   Matches, Max, Min, ValidateNested,
 } from 'class-validator';
+import { normalizeGhanaPhone } from '../auth/auth.service';
 import { AuthUser, CurrentUser, Public, Roles } from '../common/auth';
 import { PlaceDto } from '../pricing/quotes.controller';
 import { DispatchService } from '../dispatch/dispatch.service';
 import { TripsService } from './trips.service';
 
+class DeliveryDto {
+  @IsString() @Length(2, 60) recipientName: string;
+  @IsString() @Length(9, 16) recipientPhone: string;
+  @IsOptional() @IsString() @Length(0, 200) note?: string;
+}
 class RequestTripDto {
   @IsUUID() quoteId: string;
   @IsIn(['CASH', 'MOMO', 'WALLET']) paymentMethod: 'CASH' | 'MOMO' | 'WALLET';
   @IsOptional() @IsISO8601() scheduledFor?: string;
+  @IsOptional() @ValidateNested() @Type(() => DeliveryDto) delivery?: DeliveryDto;
+}
+class CompleteDto {
+  @IsOptional() @Matches(/^(\d{4}|DEMO)$/) pin?: string;
 }
 class CancelDto {
   @IsOptional() @IsString() @Length(1, 200) reason?: string;
@@ -49,7 +59,8 @@ export class TripsController {
   @Post()
   @Roles('PASSENGER')
   request(@CurrentUser() u: AuthUser, @Body() dto: RequestTripDto) {
-    return this.trips.request(u.sub, dto);
+    const delivery = dto.delivery && { ...dto.delivery, recipientPhone: normalizeGhanaPhone(dto.delivery.recipientPhone) };
+    return this.trips.request(u.sub, { ...dto, delivery });
   }
 
   @Get('active')
@@ -110,8 +121,8 @@ export class TripsController {
 
   @Post(':id/complete')
   @Roles('DRIVER')
-  complete(@CurrentUser() u: AuthUser, @Id() id: string) {
-    return this.trips.complete(u.sub, id);
+  complete(@CurrentUser() u: AuthUser, @Id() id: string, @Body() dto: CompleteDto) {
+    return this.trips.complete(u.sub, id, dto.pin);
   }
 
   @Post(':id/rate')

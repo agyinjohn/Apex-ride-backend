@@ -234,6 +234,48 @@ async function main() {
   const wallet = await call('GET', '/wallet', pToken);
   check(done2.data.paymentMethod === 'WALLET' && wallet.data.balance === 20000 - done2.data.fare, 'wallet trip debits the passenger');
 
+  // --- Delivery: recipient details, and a drop-off code texted to the recipient ---
+  {
+    const mDriver = await login('+233200000006', 'driver'); // seeded motorbike courier
+    const mSock = await connect(mDriver);
+    await call('POST', '/drivers/me/online', mDriver, { lat: OSU.lat, lng: OSU.lng });
+    await mSock.emitWithAck('driver:location', { lat: OSU.lat + 0.0002, lng: OSU.lng, heading: 0 });
+    const beat = setInterval(() => mSock.emit('driver:location', { lat: OSU.lat + 0.0002, lng: OSU.lng, heading: 0 }), 4000);
+    const sender = await login(`+23320${Math.floor(1_000_000 + Math.random() * 8_999_999)}`, 'passenger');
+    const dq = await call('POST', '/quotes', sender, { pickup: OSU, dropoff: MAKOLA });
+    const moto = dq.data.options.find((o: any) => o.category === 'MOTO_DELIVERY');
+    const noRecipient = await call('POST', '/trips', sender, { quoteId: moto.quoteId, paymentMethod: 'CASH' });
+    const ecoQ = dq.data.options.find((o: any) => o.category === 'ECONOMY');
+    const rideWithRecipient = await call('POST', '/trips', sender, {
+      quoteId: ecoQ.quoteId, paymentMethod: 'CASH', delivery: { recipientName: 'Esi', recipientPhone: '0244000111' } });
+    check(noRecipient.status === 400 && rideWithRecipient.status === 400, 'a delivery needs a recipient, and a ride takes none');
+    const dq2 = await call('POST', '/quotes', sender, { pickup: OSU, dropoff: MAKOLA });
+    const moto2 = dq2.data.options.find((o: any) => o.category === 'MOTO_DELIVERY');
+    const offerD = waitFor(mSock, 'trip:offer');
+    const del = await call('POST', '/trips', sender, {
+      quoteId: moto2.quoteId, paymentMethod: 'CASH',
+      delivery: { recipientName: 'Esi Mensah', recipientPhone: '024 400 0111', note: 'Small box of documents. Call at the gate.' } });
+    check(del.status === 201 && del.data.delivery?.recipientPhone === '+233244000111' && /^\d{4}$/.test(del.data.delivery.dropoffPin),
+      'the sender sees the recipient and the drop-off code');
+    await offerD;
+    await call('POST', `/trips/${del.data.id}/accept`, mDriver);
+    await call('POST', `/trips/${del.data.id}/arrive`, mDriver);
+    const dv = await call('GET', `/trips/${del.data.id}`, mDriver);
+    check(dv.data.delivery?.recipientName === 'Esi Mensah' && dv.data.delivery.note?.includes('gate') && !('dropoffPin' in dv.data.delivery),
+      'the courier sees who to deliver to, but not the code');
+    await call('POST', `/trips/${del.data.id}/start`, mDriver, { pin: del.data.pickupPin });
+    const noCode = await call('POST', `/trips/${del.data.id}/complete`, mDriver);
+    const badCode = await call('POST', `/trips/${del.data.id}/complete`, mDriver, { pin: del.data.delivery.dropoffPin === '0000' ? '1111' : '0000' });
+    const delivered = await call('POST', `/trips/${del.data.id}/complete`, mDriver, { pin: del.data.delivery.dropoffPin });
+    check(noCode.status === 400 && badCode.status === 400 && delivered.data.status === 'COMPLETED',
+      'a delivery completes only with the recipient\'s code');
+    const after = await call('GET', `/trips/${del.data.id}`, mDriver);
+    check(after.data.delivery.recipientPhone === null, 'the courier loses the recipient\'s number after delivery');
+    clearInterval(beat);
+    await call('POST', '/drivers/me/offline', mDriver);
+    mSock.close();
+  }
+
   // --- MoMo trip: charged to the passenger's balance at drop-off, then paid by MoMo ---
   const mPhone = `+23324${Math.floor(1_000_000 + Math.random() * 8_999_999)}`;
   const mToken = await login(mPhone, 'passenger');

@@ -49,6 +49,8 @@ It is a **modular monolith**: one deployable service with strict module boundari
 4. **Accept**: an atomic Redis script claims the offer, and a conditional SQL update assigns the driver. Two drivers can never win the same trip.
 5. **Trip**: arrival is checked against the driver's GPS (within 300 m). The trip starts only with the passenger's 4-digit PIN. Completion settles payment in the ledger.
 
+**Deliveries** need `delivery: { recipientName, recipientPhone, note? }` in `POST /trips`. Each delivery gets a second 4-digit drop-off code. When the courier collects the parcel, the recipient gets an SMS with that code (and a tracking link if `SHARE_BASE_URL` is set). The courier finishes the delivery with `POST /trips/:id/complete { pin }`. The sender sees the code in the app; the courier never does, and loses the recipient's number once the trip ends.
+
 ### Trip state machine
 
 ```
@@ -215,7 +217,7 @@ The balance is debited when the driver asks. Then:
 
 In Paystack: turn on Transfers, **turn off the transfer OTP** (Settings, Preferences), fund the Paystack balance, and send transfer events to the same webhook URL. Mobile Money bank codes come from Paystack's own list (`GET /bank?currency=GHS&type=mobile_money`), and account numbers are sent in local form (`024…`). In development without Paystack, cash-outs are marked paid at once.
 
-`GET /admin/payouts?status=` lists cash-outs for operations.
+`GET /admin/payouts?status=` lists cash-outs for operations, `GET /admin/money` gives totals, `GET /admin/unpaid-fares` lists passengers who owe for MoMo trips, and `POST /admin/payouts/:reference/check` asks Paystack about one pending cash-out now (the admin Money page uses all four).
 
 `POST /wallet/topup` returns a Paystack `checkoutUrl` (MoMo or card). The app opens it, then polls `GET /payments/:reference`, which asks Paystack about pending payments, so the wallet updates even if the webhook is late. Money is credited once, only for the exact amount requested, whichever arrives first. The app also gets a `wallet:updated` socket event.
 

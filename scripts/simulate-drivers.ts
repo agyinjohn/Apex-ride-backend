@@ -117,7 +117,7 @@ class SimDriver {
         this.log('trip started');
       }, 6000);
     } else if (this.trip.phase === 'to_dropoff') {
-      const t = await call('POST', `/trips/${this.trip.id}/complete`, this.token);
+      const t = await call('POST', `/trips/${this.trip.id}/complete`, this.token, { pin: 'DEMO' });
       this.log(`completed, fare GH₵${t.fare / 100}`);
       this.trip = null;
       this.target = null;

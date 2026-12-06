@@ -16,6 +16,7 @@ import { driverMaxDebt, LedgerService } from '../payments/ledger.service';
 import { PricingService } from '../pricing/pricing.service';
 import { LocationService } from '../realtime/location.service';
 import { RealtimeService } from '../realtime/realtime.service';
+import { SmsService } from '../notifications/sms.service';
 import { ACTIVE_STATUSES, transition } from './trip-state';
 import { TripViewService } from './trip-view.service';
 
@@ -26,7 +27,10 @@ const MAX_ROUTE_M = 150_000;
 const EARLY_END_M = 1000; // completed this far from drop-off: flagged in the audit trail
 const SHARE_TTL_MS = 12 * 3600_000;
 
-export type RequestTripInput = { quoteId: string; paymentMethod: Trip['paymentMethod']; scheduledFor?: string };
+export type DeliveryInput = { recipientName: string; recipientPhone: string; note?: string };
+export type RequestTripInput = {
+  quoteId: string; paymentMethod: Trip['paymentMethod']; scheduledFor?: string; delivery?: DeliveryInput;
+};
 export type HistoryQuery = { serviceType?: 'RIDE' | 'DELIVERY'; from?: string; to?: string; before?: string; limit?: number };
 
 function tripCode() {
@@ -45,6 +49,7 @@ export class TripsService {
     private readonly maps: MapsService,
     private readonly locations: LocationService,
     private readonly realtime: RealtimeService,
+    private readonly sms: SmsService,
   ) {}
 
   // ---------- passenger ----------
@@ -75,6 +80,8 @@ export class TripsService {
         .returning();
       if (!q) throw new BadRequestException('This price has expired. Please refresh.');
       if (scheduledFor && q.serviceType !== 'RIDE') throw new BadRequestException('Only rides can be scheduled');
+      if (q.serviceType === 'DELIVERY' && !input.delivery) throw new BadRequestException('Add who is receiving the parcel');
+      if (q.serviceType === 'RIDE' && input.delivery) throw new BadRequestException('Recipient details are only for deliveries');
 
       const owes = await this.ledger.passengerOwes(passengerId, tx);
       if (owes > 0) {
@@ -106,6 +113,10 @@ export class TripsService {
         dropoffAddress: q.dropoffAddress, dropoffLat: q.dropoffLat, dropoffLng: q.dropoffLng,
         distanceM: q.distanceM, durationS: q.durationS, polyline: q.polyline, scheduledFor,
         pickupPin: randomInt(0, 10000).toString().padStart(4, '0'),
+        ...(input.delivery ? {
+          recipientName: input.delivery.recipientName.trim(), recipientPhone: input.delivery.recipientPhone,
+          deliveryNote: input.delivery.note?.trim() || null, dropoffPin: randomInt(0, 10000).toString().padStart(4, '0'),
+        } : {}),
       }).returning();
       if (q.stops.length) {
         await tx.insert(tripStops).values(q.stops.map((s, i) => ({ tripId: t.id, seq: i + 1, ...s })));
@@ -226,11 +237,36 @@ export class TripsService {
     if (!demoBypass && trip.pickupPin !== pin) throw new BadRequestException('Wrong PIN. Ask the passenger for their 4-digit code.');
     const t = await transition(this.db, tripId, ['DRIVER_ARRIVED'], 'IN_PROGRESS', { startedAt: new Date() }, driverId);
     await this.dispatch.broadcast(t);
+    if (t.serviceType === 'DELIVERY') await this.textRecipient(t);
     return this.views.view(t, 'DRIVER');
   }
 
-  async complete(driverId: string, tripId: string) {
-    await this.authorized({ sub: driverId, role: 'DRIVER' }, tripId);
+  /** The parcel is on its way: tell the recipient, with the code and a tracking link. */
+  private async textRecipient(t: Trip) {
+    if (!t.recipientPhone || !t.dropoffPin) return;
+    const [sender] = await this.db.select({ name: users.name }).from(users).where(eq(users.id, t.passengerId));
+    const from = sender?.name?.split(' ')[0] || 'Someone';
+    const link = process.env.SHARE_BASE_URL ? ` Track it: ${(await this.shareLink(t)).url}` : '';
+    // Fire and forget: an SMS problem must not stop the trip.
+    this.sms.send(t.recipientPhone,
+      `${from} is sending you a parcel with Apex Ride. Give the driver code ${t.dropoffPin} when it arrives.${link}`)
+      .catch(() => undefined);
+  }
+
+  private async shareLink(trip: Trip) {
+    const token = trip.shareToken ?? randomBytes(24).toString('base64url');
+    await this.db.update(trips).set({ shareToken: token, shareExpiresAt: new Date(Date.now() + SHARE_TTL_MS) }).where(eq(trips.id, trip.id));
+    return { url: `${process.env.SHARE_BASE_URL ?? ''}/${token}`, token };
+  }
+
+  async complete(driverId: string, tripId: string, pin?: string) {
+    const trip = await this.authorized({ sub: driverId, role: 'DRIVER' }, tripId);
+    if (trip.dropoffPin) {
+      const demoBypass = pin === 'DEMO' && process.env.DEMO_MODE === 'true' && isDevEnv();
+      if (!demoBypass && pin !== trip.dropoffPin) {
+        throw new BadRequestException(pin ? 'Wrong code. Ask the recipient for the 4-digit code Apex texted them.' : 'Enter the recipient\'s 4-digit code');
+      }
+    }
     // Record where the trip ended. Ending far from the drop-off is flagged for review, so
     // a driver cannot quietly end trips early and still collect the upfront fare.
     const loc = await this.locations.get(driverId);
@@ -332,9 +368,7 @@ export class TripsService {
   async createShareLink(passengerId: string, tripId: string) {
     const trip = await this.authorized({ sub: passengerId, role: 'PASSENGER' }, tripId);
     if (!ACTIVE_STATUSES.includes(trip.status)) throw new BadRequestException('Only active trips can be shared');
-    const token = trip.shareToken ?? randomBytes(24).toString('base64url');
-    await this.db.update(trips).set({ shareToken: token, shareExpiresAt: new Date(Date.now() + SHARE_TTL_MS) }).where(eq(trips.id, tripId));
-    return { url: `${process.env.SHARE_BASE_URL ?? ''}/${token}`, token };
+    return this.shareLink(trip);
   }
 
   /** Public, read-only view for friends and family. No phone numbers, no PIN. */
@@ -347,7 +381,7 @@ export class TripsService {
       status: v.status, pickup: v.pickup.address, dropoff: v.dropoff.address,
       driver: v.driver && { name: v.driver.name, vehicle: v.driver.vehicle },
       driverLocation: live && { lat: live.lat, lng: live.lng },
-      startedAt: v.startedAt, completedAt: v.completedAt,
+      serviceType: v.serviceType, startedAt: v.startedAt, completedAt: v.completedAt,
     };
   }
 
