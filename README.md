@@ -102,7 +102,18 @@ Amounts are integer **pesewas**. The ledger is **double-entry**: every transacti
 
 Wallet top-ups and driver fee payments are credited only when Paystack confirms them: the **signed webhook** (HMAC-SHA512 over the raw body) or the API's own verify call to Paystack. Processing is idempotent. A payment whose amount does not match is marked `FAILED` and never credited.
 
-Cash trips leave drivers owing commission. Once a driver owes more than `DRIVER_MAX_DEBT` (default GH₵200), they stop getting offers and cannot go online until they pay it from the driver app (MoMo or card through Paystack). `GET /drivers/me` returns `canGoOnline` and a list of `blockers` (`ADD_VEHICLE`, `AWAITING_VERIFICATION`, `COMMISSION_OWED`) so the driver app can say what to do next.
+Cash trips leave drivers owing commission. Once a driver owes more than `DRIVER_MAX_DEBT` (default GH₵200), they stop getting offers and cannot go online until they pay it from the driver app (MoMo or card through Paystack). `GET /drivers/me` returns `canGoOnline` and a list of `blockers` (`ADD_VEHICLE`, `ADD_DOCUMENTS`, `AWAITING_VERIFICATION`, `COMMISSION_OWED`) so the driver app can say what to do next.
+
+### Driver documents
+
+Drivers upload six documents from the app: profile photo, driver's licence, Ghana Card, vehicle registration, roadworthy certificate and insurance. The licence, Ghana Card, roadworthy and insurance need their expiry date, which must be in the future.
+
+- `POST /drivers/me/documents/:type` is a multipart upload: field `file` (JPEG, PNG, WebP or PDF, up to 5 MB) and `expiresAt`. The type is read from the file's first bytes, not its name. Uploading again replaces the file and sends it back for review.
+- Files are stored in PostgreSQL (`driver_documents.content`), so there is no separate file store to run or secure. They are served only to the driver who uploaded them and to admins.
+- Admins review them on the Verification page: `GET /admin/documents?status=PENDING`, `GET /admin/documents/:id/file`, `PATCH /admin/documents/:id` with `{ approved, reason }`. A rejection needs a reason, which the driver sees and gets as a push.
+- The driver is verified automatically when all six are approved and in date. `PATCH /admin/drivers/:id/verify` still works for manual decisions.
+- Replacing an approved document keeps the driver verified while the new one is checked, until the old one's expiry date (30 days for documents without one). Changing the number plate rejects the vehicle papers; changing the licence number rejects the licence.
+- Every hour, a driver with an expired document is unverified, taken offline (a trip in progress finishes) and told which document to renew. Going online checks this too. Drivers get a reminder 14 days before a document expires.
 
 ## Security
 
@@ -251,7 +262,8 @@ In development without these settings, `checkoutUrl` is `null` and the apps offe
 | POST | `/payments/webhook/paystack` | Paystack (signed) |
 | POST/DELETE | `/me/devices` | passenger, driver (push tokens) |
 | GET/PUT/POST | `/drivers/me`, `/vehicle`, `/online`, `/offline`, `/earnings`, `/offer` | driver |
-| GET/PUT/PATCH/POST | `/admin/...` overview, live drivers, trips (and cancel), users, pricing, promotions, incidents, revenue, ledger check | admin |
+| GET/POST | `/drivers/me/documents`, `/drivers/me/documents/:type`, `/drivers/me/documents/:type/file` | driver (documents) |
+| GET/PUT/PATCH/POST | `/admin/...` overview, live drivers, trips (and cancel), users, pricing, promotions, incidents, revenue, ledger check, money, documents | admin |
 
 Socket.IO (`auth: { token }`):
 
@@ -269,7 +281,5 @@ Socket.IO (`auth: { token }`):
 
 - Masked calling via a voice provider
 - PostGIS service areas and H3 surge zones
-- Driver document upload and KYC checks
-- Cancellation fees and no-show handling
-- Admin screen for cash-outs and passengers' unpaid MoMo fares
+- Automatic ID checks against the NIA Ghana Card database and DVLA records
 - Rate limiting at the edge (Cloudflare or Nginx) and per-user API limits

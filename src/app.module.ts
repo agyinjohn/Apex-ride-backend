@@ -12,6 +12,8 @@ import { REDIS, RedisModule } from './common/redis.module';
 import { DbModule, PG_POOL } from './db/db.module';
 import { DispatchModule } from './dispatch/dispatch.module';
 import { DriversController } from './drivers/drivers.controller';
+import { AdminDocumentsController } from './drivers/admin-documents.controller';
+import { DocumentsService } from './drivers/documents.service';
 import { NotificationsModule } from './notifications/notifications.module';
 import { PaymentsModule } from './payments/payments.module';
 import { PricingModule } from './pricing/pricing.module';
@@ -64,7 +66,7 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
     DispatchModule,
     TripsModule,
   ],
-  controllers: [HealthController, AuthController, UsersController, DriversController, AdminController],
-  providers: [AuthService, SchedulerService, { provide: APP_GUARD, useClass: AuthGuard }],
+  controllers: [HealthController, AuthController, UsersController, DriversController, AdminController, AdminDocumentsController],
+  providers: [AuthService, SchedulerService, DocumentsService, { provide: APP_GUARD, useClass: AuthGuard }],
 })
 export class AppModule {}

@@ -11,6 +11,7 @@ import { TripViewService } from '../trips/trip-view.service';
 import { DispatchService } from '../dispatch/dispatch.service';
 import { transition } from '../trips/trip-state';
 import { PushService } from '../notifications/push.service';
+import { DocumentsService } from '../drivers/documents.service';
 
 const DISPATCH_LEAD_MS = 10 * 60_000;
 const REMIND_BEFORE_MS = 40 * 60_000;
@@ -28,7 +29,16 @@ export class SchedulerService {
     private readonly realtime: RealtimeService,
     private readonly views: TripViewService,
     private readonly push: PushService,
+    private readonly documents: DocumentsService,
   ) {}
+
+  /** Hourly: takes drivers offline when a document runs out, and warns two weeks before. */
+  @Interval(60 * 60_000)
+  async checkDocumentExpiry() {
+    if (!(await this.redis.set('lock:document-expiry', '1', 'EX', 50 * 60, 'NX'))) return;
+    const r = await this.documents.enforceExpiry();
+    if (r.unverified.length || r.warned) this.log.log(`Documents: ${r.unverified.length} drivers unverified, ${r.warned} expiry warnings`);
+  }
 
   /**
    * If the assigned driver goes silent before pickup (no GPS for 3 minutes: phone off, no

@@ -3,7 +3,7 @@
 // Live driver positions are NOT stored here: they live in Redis (see src/dispatch).
 import {
   pgTable, pgEnum, uuid, text, integer, boolean, timestamp, doublePrecision,
-  jsonb, uniqueIndex, index, primaryKey, unique,
+  jsonb, uniqueIndex, index, primaryKey, unique, customType,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 
@@ -23,6 +23,12 @@ export const ledgerAccountTypeEnum = pgEnum('ledger_account_type', [
 export const paymentStatusEnum = pgEnum('payment_status', ['PENDING', 'SUCCESS', 'FAILED']);
 export const payoutStatusEnum = pgEnum('payout_status', ['PENDING', 'PAID', 'FAILED']);
 export const momoNetworkEnum = pgEnum('momo_network', ['MTN', 'TELECEL', 'AIRTELTIGO']);
+export const documentTypeEnum = pgEnum('document_type', [
+  'PROFILE_PHOTO', 'DRIVERS_LICENSE', 'GHANA_CARD', 'VEHICLE_REGISTRATION', 'ROADWORTHY', 'INSURANCE',
+]);
+export const documentStatusEnum = pgEnum('document_status', ['PENDING', 'APPROVED', 'REJECTED']);
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => 'bytea' });
 
 const ts = (name: string) => timestamp(name, { withTimezone: true });
 const createdAt = () => ts('created_at').notNull().defaultNow();
@@ -209,6 +215,25 @@ export const tripMessages = pgTable('trip_messages', {
   readAt: ts('read_at'), // when the other side opened the chat
   createdAt: createdAt(),
 }, (t) => [index('trip_messages_trip_idx').on(t.tripId, t.createdAt)]);
+
+// A driver's papers, one current file per type: uploading again replaces the file and sends it back for review.
+// Files live in the database (max 5 MB each) so there is no separate storage to run.
+export const driverDocuments = pgTable('driver_documents', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  driverId: uuid('driver_id').notNull().references(() => drivers.userId, { onDelete: 'cascade' }),
+  type: documentTypeEnum('type').notNull(),
+  status: documentStatusEnum('status').notNull().default('PENDING'),
+  mime: text('mime').notNull(),
+  size: integer('size').notNull(),
+  content: bytea('content').notNull(),
+  expiresAt: ts('expires_at'),
+  // When a driver replaces an approved document, the old one keeps them verified until this time.
+  graceUntil: ts('grace_until'),
+  rejectReason: text('reject_reason'),
+  reviewedBy: uuid('reviewed_by').references(() => users.id),
+  reviewedAt: ts('reviewed_at'),
+  uploadedAt: ts('uploaded_at').notNull().defaultNow(),
+}, (t) => [uniqueIndex('driver_documents_driver_type_idx').on(t.driverId, t.type), index('driver_documents_status_idx').on(t.status)]);
 
 export const tripEvents = pgTable('trip_events', {
   id: uuid('id').primaryKey().defaultRandom(),

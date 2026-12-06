@@ -2,6 +2,7 @@
 // Usage: npm run dev (in one terminal), then: npm run e2e
 import 'dotenv/config';
 import { createHmac } from 'crypto';
+import { Pool } from 'pg';
 import { io, Socket } from 'socket.io-client';
 
 const API = process.env.API_URL ?? `http://localhost:${process.env.PORT ?? 3000}`;
@@ -49,6 +50,17 @@ function waitFor<T = any>(s: Socket, event: string, pred: (p: T) => boolean = ()
     };
     s.on(event, h);
   });
+}
+
+const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082', 'hex');
+const PDF = Buffer.from('%PDF-1.4\n%test\n');
+
+async function upload(token: string, type: string, file: Buffer, mime: string, expiresAt?: string) {
+  const form = new FormData();
+  form.append('file', new Blob([new Uint8Array(file)], { type: mime }), mime === 'application/pdf' ? 'doc.pdf' : 'doc.png');
+  if (expiresAt) form.append('expiresAt', expiresAt);
+  const res = await fetch(`${API}/drivers/me/documents/${type}`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: form });
+  return { status: res.status, data: await res.json() as any };
 }
 
 const ACCRA_MALL = { address: 'Accra Mall, Spintex Road', lat: 5.6214, lng: -0.1737 };
@@ -523,6 +535,61 @@ async function main() {
 
   const profile = await call('GET', '/drivers/me', dToken);
   check(profile.data.canGoOnline === true && Array.isArray(profile.data.blockers), 'driver profile says whether they can go online');
+
+  // --- Driver documents ---
+  const docDriver = await login(`+23320${Math.floor(1_000_000 + Math.random() * 8_999_999)}`, 'driver');
+  const docMe = await call('GET', '/me', docDriver);
+  await call('PUT', '/drivers/me/vehicle', docDriver, { make: 'Toyota', model: 'Vitz', color: 'Silver', plate: `GR ${Math.floor(1000 + Math.random() * 8999)}-${Math.floor(10 + Math.random() * 89)}`, category: 'ECONOMY' });
+  const fresh = await call('GET', '/drivers/me', docDriver);
+  check(fresh.data.blockers.includes('ADD_DOCUMENTS') && !fresh.data.canGoOnline, 'a new driver is asked to upload documents');
+  const notImage = await upload(docDriver, 'PROFILE_PHOTO', Buffer.from('hello, not an image'), 'image/png');
+  const noExpiry = await upload(docDriver, 'DRIVERS_LICENSE', PNG, 'image/png');
+  const pastExpiry = await upload(docDriver, 'DRIVERS_LICENSE', PNG, 'image/png', '2020-01-01');
+  const badType = await upload(docDriver, 'PASSPORT', PNG, 'image/png');
+  check(notImage.status === 400 && noExpiry.status === 400 && pastExpiry.status === 400 && badType.status === 400,
+    'uploads are checked: real image or PDF, expiry date given and in the future');
+  const inAYear = new Date(Date.now() + 365 * 86400_000).toISOString().slice(0, 10);
+  for (const [type, file, mime, exp] of [
+    ['PROFILE_PHOTO', PNG, 'image/png'], ['DRIVERS_LICENSE', PNG, 'image/png', inAYear], ['GHANA_CARD', PNG, 'image/png', inAYear],
+    ['VEHICLE_REGISTRATION', PDF, 'application/pdf'], ['ROADWORTHY', PNG, 'image/png', inAYear], ['INSURANCE', PDF, 'application/pdf', inAYear],
+  ] as [string, Buffer, string, string?][]) await upload(docDriver, type, file, mime, exp);
+  const uploaded = await call('GET', '/drivers/me/documents', docDriver);
+  check(uploaded.data.todo.length === 0 && uploaded.data.inReview.length === 6, 'all six documents uploaded and waiting for review');
+  const own = await fetch(`${API}/drivers/me/documents/INSURANCE/file`, { headers: { authorization: `Bearer ${docDriver}` } });
+  check(own.headers.get('content-type') === 'application/pdf' && Buffer.from(await own.arrayBuffer()).equals(PDF), 'a driver can view what they uploaded');
+
+  const queue = await call('GET', '/admin/documents', adminToken);
+  const mine = queue.data.filter((d: any) => d.driverId === docMe.data.id);
+  check(mine.length === 6 && !('content' in mine[0]) && mine[0].label, 'admin review queue lists the documents without the file');
+  check((await call('GET', '/admin/documents', dToken)).status === 403, 'drivers cannot see the review queue');
+  const card = mine.find((d: any) => d.type === 'GHANA_CARD');
+  const img = await fetch(`${API}/admin/documents/${card.id}/file`, { headers: { authorization: `Bearer ${adminToken}` } });
+  check(img.headers.get('content-type') === 'image/png' && Buffer.from(await img.arrayBuffer()).equals(PNG), 'admin can open the file');
+  const noReason = await call('PATCH', `/admin/documents/${card.id}`, adminToken, { approved: false });
+  const rejected = await call('PATCH', `/admin/documents/${card.id}`, adminToken, { approved: false, reason: 'The photo is blurry.' });
+  check(noReason.status === 400 && rejected.data.status === 'REJECTED', 'rejecting needs a reason');
+  for (const d of mine.filter((x: any) => x.type !== 'GHANA_CARD')) await call('PATCH', `/admin/documents/${d.id}`, adminToken, { approved: true });
+  const partly = await call('GET', '/drivers/me', docDriver);
+  const partDocs = await call('GET', '/drivers/me/documents', docDriver);
+  check(!partly.data.verified && partly.data.blockers.includes('ADD_DOCUMENTS') && partDocs.data.todo.join() === 'GHANA_CARD'
+    && partDocs.data.items.find((i: any) => i.type === 'GHANA_CARD').rejectReason === 'The photo is blurry.',
+    'the driver sees which document was rejected and why');
+  await upload(docDriver, 'GHANA_CARD', PNG, 'image/png', inAYear);
+  const cardAgain = (await call('GET', '/admin/drivers/' + docMe.data.id + '/documents', adminToken)).data.items.find((i: any) => i.type === 'GHANA_CARD');
+  const approvedLast = await call('PATCH', `/admin/documents/${cardAgain.id}`, adminToken, { approved: true });
+  const verifiedNow = await call('GET', '/drivers/me', docDriver);
+  check(approvedLast.data.driverVerified === true && verifiedNow.data.verified && verifiedNow.data.canGoOnline,
+    'approving the last document verifies the driver');
+  await upload(docDriver, 'INSURANCE', PDF, 'application/pdf', inAYear);
+  check((await call('GET', '/drivers/me', docDriver)).data.verified === true, 'replacing a document keeps the driver verified while it is checked');
+
+  const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  await pool.query(`update driver_documents set expires_at = now() - interval '1 day', grace_until = now() - interval '1 day' where driver_id = $1 and type = 'INSURANCE'`, [docMe.data.id]);
+  await pool.end();
+  const expiredOnline = await call('POST', '/drivers/me/online', docDriver, { lat: OSU.lat, lng: OSU.lng });
+  const afterExpiry = await call('GET', '/drivers/me', docDriver);
+  check(expiredOnline.status === 400 && /insurance certificate has expired/.test(expiredOnline.data.message) && !afterExpiry.data.verified
+    && afterExpiry.data.blockers.includes('ADD_DOCUMENTS'), 'an expired document takes the driver off the road and says why');
 
   // --- Admin ---
   const overview = await call('GET', '/admin/overview', adminToken);

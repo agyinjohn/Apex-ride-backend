@@ -1,4 +1,7 @@
-import { BadRequestException, Body, Controller, Get, Inject, Post, Put } from '@nestjs/common';
+import {
+  BadRequestException, Body, Controller, Get, Inject, Param, ParseEnumPipe, Post, Put, StreamableFile, UploadedFile, UseInterceptors,
+} from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { IsIn, IsLatitude, IsLongitude, IsNumber, IsOptional, IsString, Length, Matches } from 'class-validator';
 import { and, eq, gte, inArray, sql } from 'drizzle-orm';
 import { ACTIVE_STATUSES } from '../trips/trip-state';
@@ -8,6 +11,14 @@ import { drivers, trips, vehicles } from '../db/schema';
 import { LedgerService, driverMaxDebt } from '../payments/ledger.service';
 import { DispatchService } from '../dispatch/dispatch.service';
 import { LocationService } from '../realtime/location.service';
+import { DOCUMENT_LABELS, DOCUMENT_TYPES, DocumentType, DocumentsService, MAX_DOCUMENT_BYTES, VEHICLE_DOCUMENTS } from './documents.service';
+
+const docTypePipe = new ParseEnumPipe(Object.fromEntries(DOCUMENT_TYPES.map((t) => [t, t])), {
+  exceptionFactory: () => new BadRequestException('Unknown document type'),
+});
+class UploadDto {
+  @IsOptional() @IsString() expiresAt?: string;
+}
 
 class VehicleDto {
   @IsString() @Length(2, 30) make: string;
@@ -33,6 +44,7 @@ export class DriversController {
     private readonly locations: LocationService,
     private readonly ledger: LedgerService,
     private readonly dispatch: DispatchService,
+    private readonly documents: DocumentsService,
   ) {}
 
   /** The trip offer waiting for this driver, if any; the app asks when opened from a notification. */
@@ -50,6 +62,7 @@ export class DriversController {
     const blockers: string[] = [];
     if (!v) blockers.push('ADD_VEHICLE');
     if (!d.licenseNo) blockers.push('ADD_LICENSE');
+    if (!d.verified && (await this.documents.needsUpload(u.sub))) blockers.push('ADD_DOCUMENTS');
     if (!d.verified) blockers.push('AWAITING_VERIFICATION');
     if (balance < -driverMaxDebt()) blockers.push('COMMISSION_OWED');
     return {
@@ -67,6 +80,8 @@ export class DriversController {
       // A new licence must be checked again before the driver can go online.
       await this.locations.goOffline(u.sub);
       await this.db.update(drivers).set({ licenseNo, verified: false }).where(eq(drivers.userId, u.sub));
+      if (d.licenseNo) await this.documents.invalidate(u.sub, ['DRIVERS_LICENSE'], 'You changed your licence number. Upload a photo of the new licence.');
+      await this.documents.verifyIfComplete(u.sub);
     }
     return this.profile(u);
   }
@@ -84,8 +99,36 @@ export class DriversController {
       await this.db.insert(vehicles).values({ ...fields, driverId: u.sub })
         .onConflictDoUpdate({ target: vehicles.driverId, set: fields });
       await this.db.update(drivers).set({ verified: false }).where(eq(drivers.userId, u.sub));
+      if (current && current.plate !== plate) {
+        await this.documents.invalidate(u.sub, VEHICLE_DOCUMENTS, 'You changed your vehicle. Upload the papers for the new one.');
+      }
+      await this.documents.verifyIfComplete(u.sub);
     }
     return this.profile(u);
+  }
+
+  /** Upload checklist: each document's status, and what is still needed. */
+  @Get('documents')
+  async listDocuments(@CurrentUser() u: AuthUser) {
+    return this.documents.forDriver(u.sub);
+  }
+
+  /** Multipart upload: field `file` (JPEG, PNG, WebP or PDF, up to 5 MB) and `expiresAt` where the document has one. */
+  @Post('documents/:type')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_DOCUMENT_BYTES, files: 1 } }))
+  async uploadDocument(
+    @CurrentUser() u: AuthUser,
+    @Param('type', docTypePipe) type: DocumentType,
+    @UploadedFile() file: { buffer: Buffer; size: number } | undefined,
+    @Body() dto: UploadDto,
+  ) {
+    return this.documents.upload(u.sub, type, file, dto.expiresAt);
+  }
+
+  @Get('documents/:type/file')
+  async documentFile(@CurrentUser() u: AuthUser, @Param('type', docTypePipe) type: DocumentType) {
+    const d = await this.documents.file(u.sub, type);
+    return new StreamableFile(d.content, { type: d.mime, disposition: 'inline', length: d.content.length });
   }
 
   @Post('online')
@@ -93,6 +136,12 @@ export class DriversController {
     if (await this.ledger.driverOverDebtLimit(u.sub)) {
       const owed = -(await this.ledger.walletBalance(u.sub, 'DRIVER_WALLET'));
       throw new BadRequestException(`You owe GH₵${(owed / 100).toFixed(2)} in Apex fees. Pay it to go online again.`);
+    }
+    // Catches a document that ran out since the hourly check.
+    const lapsed = await this.documents.enforceExpiry(new Date(), u.sub);
+    if (lapsed.unverified.length) {
+      const names = lapsed.lapsedTypes.map((t) => DOCUMENT_LABELS[t].toLowerCase()).join(' and ');
+      throw new BadRequestException(`Your ${names} has expired. Upload the renewed one in Documents to drive again.`);
     }
     const category = await this.locations.goOnline(u.sub);
     await this.locations.update(u.sub, dto);
