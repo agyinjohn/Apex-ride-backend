@@ -113,14 +113,18 @@ export class DriversController {
   async earnings(@CurrentUser() u: AuthUser) {
     const startOfDay = new Date();
     startOfDay.setHours(0, 0, 0, 0);
-    const [today] = await this.db.select({
-      trips: sql<number>`count(*)::int`,
-      gross: sql<number>`coalesce(sum(${trips.finalFare}), 0)::int`,
-      commission: sql<number>`coalesce(sum(${trips.commission}), 0)::int`,
-    }).from(trips).where(and(eq(trips.driverId, u.sub), eq(trips.status, 'COMPLETED'), gte(trips.completedAt, startOfDay)));
+    const summary = async (since: Date) => {
+      const [r] = await this.db.select({
+        trips: sql<number>`count(*)::int`,
+        gross: sql<number>`coalesce(sum(${trips.finalFare}), 0)::int`,
+        commission: sql<number>`coalesce(sum(${trips.commission}), 0)::int`,
+      }).from(trips).where(and(eq(trips.driverId, u.sub), eq(trips.status, 'COMPLETED'), gte(trips.completedAt, since)));
+      return { ...r, net: r.gross - r.commission };
+    };
     return {
       currency: 'GHS',
-      today: { ...today, net: today.gross - today.commission },
+      today: await summary(startOfDay),
+      last7Days: await summary(new Date(startOfDay.getTime() - 6 * 86400_000)),
       wallet: await this.ledger.statement(u.sub, 'DRIVER_WALLET', 10),
     };
   }

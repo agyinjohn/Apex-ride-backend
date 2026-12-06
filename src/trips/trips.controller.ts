@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, ParseIntPipe, ParseUUIDPipe, Post, Query } from '@nestjs/common';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize, IsArray, IsIn, IsInt, IsISO8601, IsLatitude, IsLongitude, IsOptional, IsString, IsUUID, Length,
@@ -100,6 +100,12 @@ export class TripsController {
   @Roles('DRIVER')
   start(@CurrentUser() u: AuthUser, @Id() id: string, @Body() dto: StartDto) {
     return this.trips.start(u.sub, id, dto.pin);
+  }
+
+  @Post(':id/stops/:seq/arrive')
+  @Roles('DRIVER')
+  reachStop(@CurrentUser() u: AuthUser, @Id() id: string, @Param('seq', new ParseIntPipe()) seq: number) {
+    return this.trips.reachStop(u.sub, id, seq);
   }
 
   @Post(':id/complete')

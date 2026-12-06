@@ -58,7 +58,7 @@ export class TripViewService {
       distanceM: t.distanceM, durationS: t.durationS, polyline: t.polyline,
       ...(viewer === 'PASSENGER' ? { pickupPin: t.pickupPin } : {}),
       scheduledFor: t.scheduledFor, requestedAt: t.requestedAt, assignedAt: t.assignedAt, arrivedAt: t.arrivedAt,
-      startedAt: t.startedAt, completedAt: t.completedAt, cancelledAt: t.cancelledAt, cancelReason: t.cancelReason,
+      startedAt: t.startedAt, completedAt: t.completedAt, cancelledAt: t.cancelledAt, cancelledBy: t.cancelledBy, cancelReason: t.cancelReason,
       driver, passenger,
     };
   }

@@ -194,6 +194,23 @@ export class TripsService {
     return this.views.view(t, 'DRIVER');
   }
 
+  /** Marks an extra stop as reached; checked against the driver's GPS like pickup arrival. */
+  async reachStop(driverId: string, tripId: string, seq: number) {
+    const trip = await this.authorized({ sub: driverId, role: 'DRIVER' }, tripId);
+    if (trip.status !== 'IN_PROGRESS') throw new BadRequestException('Start the trip first');
+    const [stop] = await this.db.select().from(tripStops).where(and(eq(tripStops.tripId, tripId), eq(tripStops.seq, seq)));
+    if (!stop) throw new NotFoundException('Stop not found');
+    if (!stop.reachedAt) {
+      const loc = await this.locations.get(driverId);
+      if (!loc || haversineM(loc, stop) > ARRIVAL_RADIUS_M) throw new BadRequestException('You are not at this stop yet');
+      await this.db.update(tripStops).set({ reachedAt: new Date() }).where(and(eq(tripStops.tripId, tripId), eq(tripStops.seq, seq)));
+      await this.db.insert(tripEvents).values({ tripId, type: 'stop_reached', actorId: driverId, data: { seq } });
+    }
+    const t = await this.views.load(tripId);
+    await this.dispatch.broadcast(t);
+    return this.views.view(t, 'DRIVER');
+  }
+
   /** The passenger reads a 4-digit PIN to the driver, so the right person gets in the right car. */
   async start(driverId: string, tripId: string, pin: string) {
     const trip = await this.authorized({ sub: driverId, role: 'DRIVER' }, tripId);

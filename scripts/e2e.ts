@@ -149,6 +149,10 @@ async function main() {
   const edit = await call('POST', `/trips/${trip.data.id}/route`, pToken, { stops: [MAKOLA] });
   check(edit.status === 201 && edit.data.fare > eco.total, `adding a stop re-prices the trip (GH₵${edit.data.fare / 100})`);
 
+  const farStop = await call('POST', `/trips/${trip.data.id}/stops/1/arrive`, dToken);
+  const noStop = await call('POST', `/trips/${trip.data.id}/stops/9/arrive`, dToken);
+  check(farStop.status === 400 && noStop.status === 404, 'a stop can only be marked reached when the driver is there');
+
   const carChange = await call('PUT', '/drivers/me/vehicle', dToken, { make: 'Kia', model: 'Rio', color: 'Red', plate: 'GE 7734-21', category: 'ECONOMY' });
   check(carChange.status === 400, 'driver cannot change vehicle during a trip');
 

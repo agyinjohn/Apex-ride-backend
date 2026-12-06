@@ -7,6 +7,7 @@ import { REDIS } from '../common/redis.module';
 import { drivers, trips } from '../db/schema';
 import { LocationService } from '../realtime/location.service';
 import { RealtimeService } from '../realtime/realtime.service';
+import { TripViewService } from '../trips/trip-view.service';
 import { DispatchService } from '../dispatch/dispatch.service';
 import { transition } from '../trips/trip-state';
 
@@ -23,6 +24,7 @@ export class SchedulerService {
     private readonly dispatch: DispatchService,
     private readonly locations: LocationService,
     private readonly realtime: RealtimeService,
+    private readonly views: TripViewService,
   ) {}
 
   /**
@@ -49,7 +51,8 @@ export class SchedulerService {
       await this.redis.del(`driver:trip:${t.driverId}`);
       await this.locations.goOffline(t.driverId).catch(() => undefined);
       await this.dispatch.exclude(t.id, t.driverId);
-      this.realtime.toUser(t.driverId, 'trip:updated', { id: t.id, status: 'CANCELLED', cancelReason: 'driver_unreachable' });
+      this.realtime.toUser(t.driverId, 'trip:updated',
+        { ...(await this.views.view(back, 'DRIVER')), status: 'CANCELLED', cancelReason: 'driver_unreachable' });
       await this.dispatch.broadcast(back);
       this.dispatch.start(back.id);
     }
