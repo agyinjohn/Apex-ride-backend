@@ -16,6 +16,7 @@ import { driverMaxDebt, LedgerService } from '../payments/ledger.service';
 import { PricingService } from '../pricing/pricing.service';
 import { LocationService } from '../realtime/location.service';
 import { RealtimeService } from '../realtime/realtime.service';
+import { VoiceService } from '../voice/voice.service';
 import { SmsService } from '../notifications/sms.service';
 import { ACTIVE_STATUSES, transition } from './trip-state';
 import { TripViewService } from './trip-view.service';
@@ -56,6 +57,7 @@ export class TripsService {
     private readonly locations: LocationService,
     private readonly realtime: RealtimeService,
     private readonly sms: SmsService,
+    private readonly voice: VoiceService,
   ) {}
 
   // ---------- passenger ----------
@@ -453,13 +455,10 @@ export class TripsService {
   }
 
   /** Masked calling: returns a proxy number so neither side sees the other's real phone. */
+  /** The Apex number to call and this side's call code; `proxyNumber` is null without a voice provider. */
   async callProxy(user: AuthUser, tripId: string) {
     const trip = await this.authorized(user, tripId);
-    if (!['DRIVER_ASSIGNED', 'DRIVER_ARRIVED', 'IN_PROGRESS'].includes(trip.status)) {
-      throw new ForbiddenException('Calls are only available during an active trip');
-    }
-    // Integrate a voice provider (e.g. Twilio Proxy or Africa's Talking) to bridge both numbers.
-    return { proxyNumber: process.env.CALL_PROXY_NUMBER ?? null, note: 'Configure a voice provider for masked calls' };
+    return this.voice.forApp(user, trip);
   }
 
   async events(tripId: string) {

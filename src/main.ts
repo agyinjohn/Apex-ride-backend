@@ -8,6 +8,7 @@ import Redis from 'ioredis';
 import type { ServerOptions } from 'socket.io';
 import { AppModule } from './app.module';
 import { SmsService } from './notifications/sms.service';
+import { VoiceService } from './voice/voice.service';
 import { isDevEnv } from './common/env';
 import { AllExceptionsFilter } from './common/pg-exception.filter';
 
@@ -38,6 +39,9 @@ function checkConfig() {
   if (!isDevEnv() && process.env.DEMO_MODE === 'true') Logger.warn('DEMO_MODE is ignored outside development', 'Bootstrap');
   const smsProblems = new SmsService().configProblems();
   if (smsProblems.length) throw new Error(`SMS is not configured: ${smsProblems.join('; ')}`);
+  const voiceProblems = new VoiceService(null as never, null as never).configProblems();
+  if (voiceProblems.length) throw new Error(`Masked calls are not configured: ${voiceProblems.join('; ')}`);
+  if (!process.env.VOICE_PROVIDER) Logger.warn('VOICE_PROVIDER is not set; in-app calls are disabled (chat still works)', 'Bootstrap');
   if (!isDevEnv() && !process.env.PAYSTACK_SECRET_KEY) Logger.warn('PAYSTACK_SECRET_KEY is not set; wallet payments are disabled', 'Bootstrap');
   if (!process.env.FCM_SERVICE_ACCOUNT && !process.env.FCM_SERVICE_ACCOUNT_FILE) {
     Logger.warn('FCM_SERVICE_ACCOUNT is not set; push notifications are disabled', 'Bootstrap');

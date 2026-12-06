@@ -31,6 +31,11 @@ jobs:
       NO_SHOW_WAIT_S: "2" # so the e2e run can test a no-show without waiting 5 minutes
       # Any value turns on the signed-webhook checks; no request ever reaches Paystack.
       PAYSTACK_SECRET_KEY: sk_test_ci_only
+      # Masked calls: the e2e run plays the voice provider's webhooks; no call is ever placed.
+      VOICE_PROVIDER: africastalking
+      VOICE_NUMBER: "+233302000000"
+      VOICE_WEBHOOK_TOKEN: ci-only-voice-token
+      PUBLIC_API_URL: http://localhost:3000
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

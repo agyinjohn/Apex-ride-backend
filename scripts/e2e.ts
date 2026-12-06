@@ -138,6 +138,39 @@ async function main() {
   const again = await call('POST', `/trips/${offer.tripId}/accept`, dToken);
   check(again.status === 409, 'offer cannot be accepted twice');
 
+  // --- Masked calls (needs VOICE_* settings on the server) ---
+  {
+    const pc = await call('POST', `/trips/${trip.data.id}/call`, pToken);
+    const dc = await call('POST', `/trips/${trip.data.id}/call`, dToken);
+    if (!pc.data.proxyNumber) {
+      check(pc.status === 201 && pc.data.code === null, 'without a voice provider the call endpoint says calls are off');
+    } else {
+      check(/^\d{5}$/.test(pc.data.code) && pc.data.code !== dc.data.code, 'each side gets the Apex number and its own call code');
+      const token = process.env.VOICE_WEBHOOK_TOKEN!;
+      const provider = process.env.VOICE_PROVIDER!;
+      const hook = async (path: string, form: Record<string, string>, tok = token) => {
+        const r = await fetch(`${API}/voice/${provider}/${path}?token=${tok}`, {
+          method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form),
+        });
+        return { status: r.status, text: await r.text() };
+      };
+      const fromKey = provider === 'twilio' ? 'From' : 'callerNumber';
+      const digitKey = provider === 'twilio' ? 'Digits' : 'dtmfDigits';
+      const forged = await hook('inbound', { [fromKey]: passengerPhone, isActive: '1' }, 'not-the-token');
+      check(forged.status === 403, 'voice webhooks reject a wrong token');
+      const byNumber = await hook('inbound', { [fromKey]: passengerPhone, isActive: '1' });
+      check(byNumber.text.includes('+233200000003') && byNumber.text.includes('your driver'),
+        'a passenger calling the Apex number is put through to their driver');
+      const driverCalls = await hook('inbound', { [fromKey]: '+233200000003', isActive: '1' });
+      check(driverCalls.text.includes(passengerPhone) && !driverCalls.text.includes('+233200000003"'), 'the driver is put through to the passenger');
+      const stranger = await hook('inbound', { [fromKey]: '+233209999990', isActive: '1' });
+      const byCode = await hook('digits', { [digitKey]: dc.data.code });
+      const wrongCode = await hook('digits', { [digitKey]: '00000' });
+      check(/GetDigits|Gather/.test(stranger.text) && byCode.text.includes(passengerPhone) && /not valid/.test(wrongCode.text),
+        'an unknown phone is asked for the call code, which connects the right side');
+    }
+  }
+
   // --- In-trip chat ---
   {
     const gotP = waitFor(pSock, 'trip:message');

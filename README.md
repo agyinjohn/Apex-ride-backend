@@ -139,7 +139,7 @@ Drivers upload six documents from the app: profile photo, driver's licence, Ghan
 | Driver gaming | Changing vehicle or licence takes the driver offline until re-verified; not allowed during a trip |
 | Account role confusion | A passenger number cannot sign in to the driver or admin app |
 | IDOR on trips | Every trip read and write checks the caller is its passenger, driver or an admin; returns 404 otherwise |
-| Driver privacy | Passengers get the driver's first name, never a phone number; calls go through a masked proxy number |
+| Driver privacy | Passengers get the driver's first name, never a phone number; calls go through the Apex number, so neither side sees the other's |
 | Wrong car / impersonation | Trip starts only with the passenger's 4-digit pickup PIN |
 | GPS spoofing | Jumps faster than 180 km/h are rejected and counted per driver |
 | Fare tampering | The client sends only a `quoteId`; the price comes from the server-side quote |
@@ -222,6 +222,25 @@ The apps register their token with `POST /me/devices` after sign-in and remove i
 
 Each status change notifies once, even with several API instances. A driver who opens the app from an offer notification gets it from `GET /drivers/me/offer`.
 
+### Masked calls
+
+Passengers and drivers call each other through one Apex number, so neither sees the other's real number.
+
+1. The app calls `POST /trips/:id/call`, which returns `proxyNumber` (the Apex number) and a 5-digit `code` for this side of the trip. Calls are only open while the driver is on the way, waiting or driving.
+2. The person calls the Apex number. The voice provider asks `POST /voice/<provider>/inbound`.
+3. If the caller's number belongs to someone on an active trip, they are put straight through to the other side, with the Apex number shown as the caller ID. Calls are capped at 10 minutes and are not recorded.
+4. Calling from a number Apex doesn't know (a second SIM, a borrowed phone), they are asked for the code from the app, then connected the same way.
+
+Each call is logged in the trip's audit trail. Setup:
+
+- `VOICE_PROVIDER`: `africastalking` (works with Ghana numbers) or `twilio`.
+- `VOICE_NUMBER`: the number you rent from the provider, in `+233…` form.
+- `VOICE_WEBHOOK_TOKEN`: a long random value; set the number's voice callback URL to `PUBLIC_API_URL/voice/<provider>/inbound?token=<VOICE_WEBHOOK_TOKEN>`.
+- `PUBLIC_API_URL`: the API's public HTTPS address, used for the code prompt's callback.
+- `TWILIO_AUTH_TOKEN` (Twilio only): turns on Twilio's request signature check as well.
+
+The server refuses to start with a provider set and these missing. Without a provider, `proxyNumber` is `null` and the apps offer chat instead.
+
 ### Payments (Paystack)
 
 Set `PAYSTACK_SECRET_KEY` and `PAYSTACK_PLACEHOLDER_EMAIL_DOMAIN`, and point the Paystack webhook to `https://<your API>/payments/webhook/paystack`.
@@ -292,7 +311,6 @@ Socket.IO (`auth: { token }`):
 
 ## Roadmap
 
-- Masked calling via a voice provider
 - PostGIS service areas and H3 surge zones
 - Automatic ID checks against the NIA Ghana Card database and DVLA records
 - Rate limiting at the edge (Cloudflare or Nginx) and per-user API limits
