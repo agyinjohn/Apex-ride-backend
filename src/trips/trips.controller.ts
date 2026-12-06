@@ -134,6 +134,12 @@ export class TripsController {
     return this.trips.reachStop(u.sub, id, seq);
   }
 
+  @Post(':id/no-show')
+  @Roles('DRIVER')
+  noShow(@CurrentUser() u: AuthUser, @Id() id: string) {
+    return this.trips.noShow(u.sub, id);
+  }
+
   @Post(':id/complete')
   @Roles('DRIVER')
   complete(@CurrentUser() u: AuthUser, @Id() id: string, @Body() dto: CompleteDto) {

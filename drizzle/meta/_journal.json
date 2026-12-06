@@ -36,6 +36,13 @@
       "when": 1796575916529,
       "tag": "0004_delivery_details",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796577591111,
+      "tag": "0005_cancellation_fees",
+      "breakpoints": true
     }
   ]
 }

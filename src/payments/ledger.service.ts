@@ -118,6 +118,20 @@ export class LedgerService {
     return { commission, method: 'CASH' };
   }
 
+  /**
+   * A late cancellation or no-show: the fee comes off the passenger's balance (it can go below
+   * zero, and they pay it before booking again); the driver gets it less commission.
+   */
+  async chargeCancellation(tx: Tx, trip: Trip, fee: number) {
+    if (fee <= 0 || !trip.driverId) return;
+    const commission = Math.round(fee * COMMISSION_RATE);
+    await this.post(tx, `trip:${trip.id}:cancel-fee`, `Trip ${trip.code} cancellation fee`, [
+      { accountId: await this.account(tx, trip.passengerId, 'PASSENGER_WALLET'), amount: -fee },
+      { accountId: await this.account(tx, trip.driverId, 'DRIVER_WALLET'), amount: fee - commission },
+      { accountId: await this.account(tx, null, 'PLATFORM_REVENUE'), amount: commission },
+    ], trip.id);
+  }
+
   /** Money paid in through the provider: a passenger top-up, or a driver paying commission owed. */
   async creditTopUp(
     tx: Tx, userId: string, reference: string, amount: number,

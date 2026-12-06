@@ -28,6 +28,7 @@ jobs:
       REDIS_URL: redis://localhost:6379
       JWT_SECRET: ci-only-secret-not-used-anywhere-else-0123456789
       OTP_DEV_ECHO: "true"
+      NO_SHOW_WAIT_S: "2" # so the e2e run can test a no-show without waiting 5 minutes
       # Any value turns on the signed-webhook checks; no request ever reaches Paystack.
       PAYSTACK_SECRET_KEY: sk_test_ci_only
     steps:

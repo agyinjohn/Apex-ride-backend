@@ -234,6 +234,54 @@ async function main() {
   const wallet = await call('GET', '/wallet', pToken);
   check(done2.data.paymentMethod === 'WALLET' && wallet.data.balance === 20000 - done2.data.fare, 'wallet trip debits the passenger');
 
+  // --- Cancellation fees and no-shows ---
+  {
+    const cp = await login(`+23320${Math.floor(1_000_000 + Math.random() * 8_999_999)}`, 'passenger');
+    const book = async () => {
+      const q = await call('POST', '/quotes', cp, { pickup: OSU, dropoff: ACCRA_MALL });
+      const offerP = waitFor(dSock, 'trip:offer');
+      const t = await call('POST', '/trips', cp, { quoteId: q.data.options.find((o: any) => o.category === 'ECONOMY').quoteId, paymentMethod: 'CASH' });
+      await offerP;
+      await call('POST', `/trips/${t.data.id}/accept`, dToken);
+      return t.data.id as string;
+    };
+    const dBefore = (await call('GET', '/wallet', dToken)).data.balance;
+    const t1 = await book();
+    const v1 = await call('GET', `/trips/${t1}`, cp);
+    const free = await call('POST', `/trips/${t1}/cancel`, cp, { reason: 'changed my mind' });
+    check(v1.data.cancelFeeNow === 0 && free.data.cancellationFee === 0 && (await call('GET', '/wallet', cp)).data.owes === 0,
+      'cancelling right after a driver accepts is free');
+    const t2 = await book();
+    await call('POST', `/trips/${t2}/arrive`, dToken);
+    const v2 = await call('GET', `/trips/${t2}`, cp);
+    const late = await call('POST', `/trips/${t2}/cancel`, cp, { reason: 'too late' });
+    const owes = (await call('GET', '/wallet', cp)).data.owes;
+    const dAfter = (await call('GET', '/wallet', dToken)).data.balance;
+    check(v2.data.cancelFeeNow === 500 && late.data.cancellationFee === 500 && owes === 500 && dAfter - dBefore === 400,
+      'cancelling once the driver has arrived costs the fee; the driver gets it less commission');
+    const pay = await call('POST', '/payments/outstanding', cp, {});
+    await call('POST', `/payments/dev/confirm/${pay.data.reference}`, cp);
+    const t3 = await book();
+    await call('POST', `/trips/${t3}/arrive`, dToken);
+    const tooEarly = await call('POST', `/trips/${t3}/no-show`, dToken);
+    const byPassenger = await call('POST', `/trips/${t3}/no-show`, cp);
+    check(tooEarly.status === 400 && /wait/i.test(tooEarly.data.message) && byPassenger.status === 403,
+      'a no-show can only be reported by the driver, after the wait');
+    const wait = Number(process.env.NO_SHOW_WAIT_S ?? 300);
+    if (wait <= 10) {
+      await new Promise((r) => setTimeout(r, wait * 1000 + 300));
+      const ns = await call('POST', `/trips/${t3}/no-show`, dToken);
+      const pv = await call('GET', `/trips/${t3}`, cp);
+      const profile = await call('GET', '/drivers/me', dToken);
+      check(ns.data.status === 'CANCELLED' && pv.data.cancelReason === 'no_show' && pv.data.cancellationFee === 500
+        && (await call('GET', '/wallet', cp)).data.owes === 500 && profile.data.status === 'ONLINE',
+        'a no-show charges the passenger and frees the driver');
+    } else {
+      await call('POST', `/trips/${t3}/cancel`, dToken, { reason: 'test' });
+      console.log('      (no-show completion skipped: set NO_SHOW_WAIT_S<=10 on the server and here to test it)');
+    }
+  }
+
   // --- Scheduled rides: list, move, cancel ---
   {
     const sp = await login(`+23320${Math.floor(1_000_000 + Math.random() * 8_999_999)}`, 'passenger');

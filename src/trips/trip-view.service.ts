@@ -4,6 +4,7 @@ import { DB, Database } from '../db/db.module';
 import { LedgerService } from '../payments/ledger.service';
 import { Role, Trip, tripStops, trips, users, vehicles } from '../db/schema';
 import { ACTIVE_STATUSES } from './trip-state';
+import { cancellationFeeFor, noShowWaitMs } from './cancellation';
 
 const firstName = (n: string | null) => (n ?? '').split(' ')[0] || 'Apex user';
 const rating = (sum: number, count: number) => (count ? Math.round((sum / count) * 100) / 100 : null);
@@ -71,6 +72,12 @@ export class TripViewService {
       } : null,
       scheduledFor: t.scheduledFor, requestedAt: t.requestedAt, assignedAt: t.assignedAt, arrivedAt: t.arrivedAt,
       startedAt: t.startedAt, completedAt: t.completedAt, cancelledAt: t.cancelledAt, cancelledBy: t.cancelledBy, cancelReason: t.cancelReason,
+      cancellationFee: t.cancellationFee,
+      // What cancelling now would cost the passenger, shown before they confirm.
+      ...(viewer === 'PASSENGER' ? { cancelFeeNow: cancellationFeeFor(t) } : {}),
+      // When the driver may report a no-show.
+      ...(viewer === 'DRIVER' && t.status === 'DRIVER_ARRIVED' && t.arrivedAt
+        ? { noShowAt: new Date(t.arrivedAt.getTime() + noShowWaitMs()) } : {}),
       driver, passenger,
     };
   }

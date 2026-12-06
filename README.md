@@ -49,6 +49,8 @@ It is a **modular monolith**: one deployable service with strict module boundari
 4. **Accept**: an atomic Redis script claims the offer, and a conditional SQL update assigns the driver. Two drivers can never win the same trip.
 5. **Trip**: arrival is checked against the driver's GPS (within 300 m). The trip starts only with the passenger's 4-digit PIN. Completion settles payment in the ledger.
 
+**Cancellations.** Cancelling is free until a driver accepts and for 2 minutes after. After that, and once the driver is at the pickup, it costs `CANCEL_FEE` (default GH₵5). It is free again if the driver has taken more than 15 minutes without arriving. A driver who has waited `NO_SHOW_WAIT_S` (default 5 minutes) at the pickup can report a no-show (`POST /trips/:id/no-show`), which charges the same fee. The fee comes off the passenger's balance, so they pay it by MoMo before their next booking (the same 402 `PAYMENT_DUE` flow as unpaid MoMo fares). The driver gets it less the 20% commission. The passenger trip view has `cancelFeeNow`, the driver's has `noShowAt`, and both have `cancellationFee` once cancelled.
+
 **Deliveries** need `delivery: { recipientName, recipientPhone, note? }` in `POST /trips`. Each delivery gets a second 4-digit drop-off code. When the courier collects the parcel, the recipient gets an SMS with that code (and a tracking link if `SHARE_BASE_URL` is set). The courier finishes the delivery with `POST /trips/:id/complete { pin }`. The sender sees the code in the app; the courier never does, and loses the recipient's number once the trip ends.
 
 ### Trip state machine
@@ -238,7 +240,7 @@ In development without these settings, `checkoutUrl` is `null` and the apps offe
 | POST | `/trips/:id/route`, `/share` | passenger |
 | GET | `/trips/scheduled` | passenger (upcoming scheduled rides) |
 | POST | `/trips/:id/reschedule` | passenger (new time, same price) |
-| POST | `/trips/:id/accept`, `/decline`, `/arrive`, `/start`, `/complete` | driver |
+| POST | `/trips/:id/accept`, `/decline`, `/arrive`, `/start`, `/complete`, `/no-show` | driver |
 | GET | `/share/:token` | public |
 | GET/POST | `/wallet`, `/wallet/topup`, `/payments/:reference` | passenger, driver |
 | POST | `/payments/outstanding` | passenger (pay MoMo trips) |

@@ -19,6 +19,7 @@ import { RealtimeService } from '../realtime/realtime.service';
 import { SmsService } from '../notifications/sms.service';
 import { ACTIVE_STATUSES, transition } from './trip-state';
 import { TripViewService } from './trip-view.service';
+import { cancellationFeeFor, cancelFee, noShowWaitMs } from './cancellation';
 
 const ARRIVAL_RADIUS_M = 300;
 const MIN_SCHEDULE_LEAD_MS = 20 * 60_000;
@@ -87,7 +88,7 @@ export class TripsService {
       if (owes > 0) {
         throw new HttpException({
           statusCode: 402, code: 'PAYMENT_DUE', amountDue: owes,
-          message: `Pay the GH₵${(owes / 100).toFixed(2)} you owe for your last MoMo trip to book again`,
+          message: `Pay the GH₵${(owes / 100).toFixed(2)} you owe to book again`,
         }, 402);
       }
       if (input.paymentMethod === 'WALLET') {
@@ -164,12 +165,49 @@ export class TripsService {
       return { ok: true };
     }
 
-    const t = await transition(this.db, tripId, ['SCHEDULED', 'SEARCHING', 'DRIVER_ASSIGNED', 'DRIVER_ARRIVED'], 'CANCELLED',
-      { cancelledAt: new Date(), cancelledBy: user.role, cancelReason: reason ?? null }, user.sub);
+    const t = await this.db.transaction(async (tx) => {
+      const [current] = await tx.select().from(trips).where(eq(trips.id, tripId)).for('update');
+      const fee = user.role === 'PASSENGER' ? cancellationFeeFor(current) : 0;
+      const done = await transition(tx, tripId, ['SCHEDULED', 'SEARCHING', 'DRIVER_ASSIGNED', 'DRIVER_ARRIVED'], 'CANCELLED',
+        { cancelledAt: new Date(), cancelledBy: user.role, cancelReason: reason ?? null, cancellationFee: fee }, user.sub,
+        fee ? { fee } : {});
+      await this.ledger.chargeCancellation(tx, current, fee);
+      return done;
+    });
     await this.dispatch.signal(tripId, 'cancelled');
     if (trip.driverId) await this.releaseDriver(trip.driverId);
     await this.dispatch.broadcast(t);
     return this.views.view(t, user.role);
+  }
+
+  /**
+   * The driver waited at the pickup and nobody came. After the wait, the driver can end the
+   * trip; the passenger pays the no-show fee and the driver is free for the next trip.
+   */
+  async noShow(driverId: string, tripId: string) {
+    await this.authorized({ sub: driverId, role: 'DRIVER' }, tripId);
+    const loc = await this.locations.get(driverId);
+    const t = await this.db.transaction(async (tx) => {
+      const [current] = await tx.select().from(trips).where(eq(trips.id, tripId)).for('update');
+      if (current.status !== 'DRIVER_ARRIVED' || !current.arrivedAt) {
+        throw new BadRequestException('You can report a no-show only while waiting at the pickup');
+      }
+      const left = noShowWaitMs() - (Date.now() - current.arrivedAt.getTime());
+      if (left > 0) throw new BadRequestException(`Please wait ${Math.ceil(left / 60_000)} more minute${left > 60_000 ? 's' : ''} before reporting a no-show`);
+      // Still at the pickup: a driver cannot drive off and claim the fee.
+      if (loc && haversineM(loc, { lat: current.pickupLat, lng: current.pickupLng }) > ARRIVAL_RADIUS_M) {
+        throw new BadRequestException('Go back to the pickup point to report a no-show');
+      }
+      const fee = cancelFee();
+      const done = await transition(tx, tripId, ['DRIVER_ARRIVED'], 'CANCELLED',
+        { cancelledAt: new Date(), cancelledBy: 'DRIVER', cancelReason: 'no_show', cancellationFee: fee }, driverId,
+        { fee, waitedS: Math.round((Date.now() - current.arrivedAt.getTime()) / 1000) });
+      await this.ledger.chargeCancellation(tx, current, fee);
+      return done;
+    });
+    await this.releaseDriver(driverId);
+    await this.dispatch.broadcast(t);
+    return this.views.view(t, 'DRIVER');
   }
 
   /**

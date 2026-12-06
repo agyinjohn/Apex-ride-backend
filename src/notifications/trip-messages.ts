@@ -13,6 +13,8 @@ export interface TripForPush {
   pickup: { address: string };
   dropoff: { address: string };
   cancelledBy: string | null;
+  cancelReason?: string | null;
+  cancellationFee?: number;
   scheduledFor: Date | string | null;
   driver: { name: string | null; vehicle: { make: string | null; model: string | null; color: string | null; plate: string } | null } | null;
 }
@@ -71,8 +73,13 @@ export function tripPushes(prev: Status | null, t: TripForPush, previousDriverId
     case 'CANCELLED': {
       const out: TripPushes = {};
       if (t.cancelledBy === 'ADMIN') out.passenger = forPassenger(`${delivery ? 'Delivery' : 'Trip'} cancelled`, 'Apex support cancelled this trip. You have not been charged.');
+      if (t.cancelReason === 'no_show') {
+        out.passenger = forPassenger(`${delivery ? 'Delivery' : 'Trip'} cancelled: no-show`,
+          `${driver} waited at ${place(t.pickup.address)} but could not find you. A ${ghs(t.cancellationFee ?? 0)} no-show fee applies.`);
+      }
       if (previousDriverId && t.cancelledBy !== 'DRIVER' && (prev === 'DRIVER_ASSIGNED' || prev === 'DRIVER_ARRIVED' || prev === 'IN_PROGRESS')) {
-        out.driver = forDriver('Trip cancelled', t.cancelledBy === 'ADMIN' ? `Apex support cancelled trip ${t.code}.` : `The ${delivery ? 'sender' : 'passenger'} cancelled trip ${t.code}.`);
+        const fee = t.cancellationFee ? ` You get the ${ghs(t.cancellationFee)} cancellation fee, less Apex's commission.` : '';
+        out.driver = forDriver('Trip cancelled', t.cancelledBy === 'ADMIN' ? `Apex support cancelled trip ${t.code}.` : `The ${delivery ? 'sender' : 'passenger'} cancelled trip ${t.code}.${fee}`);
       }
       return out;
     }

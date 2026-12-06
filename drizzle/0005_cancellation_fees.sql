@@ -1,0 +1,1 @@
+ALTER TABLE "trips" ADD COLUMN "cancellation_fee" integer DEFAULT 0 NOT NULL;

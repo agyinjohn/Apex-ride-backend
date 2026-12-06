@@ -166,6 +166,7 @@ export const trips = pgTable('trips', {
   cancelledAt: ts('cancelled_at'),
   cancelledBy: roleEnum('cancelled_by'),
   cancelReason: text('cancel_reason'),
+  cancellationFee: integer('cancellation_fee').notNull().default(0), // charged for a late cancel or no-show
   shareToken: text('share_token').unique(),
   shareExpiresAt: ts('share_expires_at'),
   pickupPin: text('pickup_pin').notNull(), // 4 digits the passenger gives the driver at pickup
