@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Put, Query } from '@nestjs/common';
 import { IsIn, IsInt, IsOptional, IsString, Length, Max, Min } from 'class-validator';
 import { normalizeGhanaPhone } from '../auth/auth.service';
 import { AuthUser, CurrentUser, Roles } from '../common/auth';
@@ -46,5 +46,23 @@ export class PayoutsController {
   @Roles('ADMIN')
   list(@Query() q: PayoutListQuery) {
     return this.payouts.list(q.status);
+  }
+
+  @Get('admin/money')
+  @Roles('ADMIN')
+  money() {
+    return this.payouts.summary();
+  }
+
+  @Get('admin/unpaid-fares')
+  @Roles('ADMIN')
+  unpaid() {
+    return this.payouts.owing();
+  }
+
+  @Post('admin/payouts/:reference/check')
+  @Roles('ADMIN')
+  check(@Param('reference') reference: string) {
+    return this.payouts.check(reference);
   }
 }

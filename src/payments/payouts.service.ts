@@ -1,12 +1,12 @@
-import { BadRequestException, Inject, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { randomBytes } from 'crypto';
-import { and, desc, eq, lt } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lt, sql } from 'drizzle-orm';
 import Redis from 'ioredis';
 import { envInt, isDevEnv } from '../common/env';
 import { REDIS } from '../common/redis.module';
 import { DB, Database } from '../db/db.module';
-import { drivers, payouts, users } from '../db/schema';
+import { drivers, ledgerAccounts, ledgerEntries, payouts, trips, users } from '../db/schema';
 import { PushService } from '../notifications/push.service';
 import { RealtimeService } from '../realtime/realtime.service';
 import { LedgerService } from './ledger.service';
@@ -155,17 +155,36 @@ export class PayoutsService {
     if (!(await this.redis.set('lock:payouts', '1', 'EX', 110, 'NX'))) return;
     const stale = await this.db.select().from(payouts)
       .where(and(eq(payouts.status, 'PENDING'), lt(payouts.createdAt, new Date(Date.now() - 3 * 60_000))));
-    for (const p of stale) {
-      try {
-        const t = await this.paystack.verifyTransfer(p.reference);
-        await this.settle(p.reference, transferOutcome(t.status), `Paystack: ${t.status}`);
-      } catch (err) {
-        // Paystack has no transfer with this reference: the request never reached it.
-        const notThere = err instanceof PaystackError && err.definite;
-        if (notThere && Date.now() - p.createdAt.getTime() > 15 * 60_000) {
-          await this.settle(p.reference, 'failed', 'The transfer was never created');
-        }
+    for (const p of stale) await this.checkOne(p);
+  }
+
+  /** Admin "check now": asks Paystack about one pending cash-out straight away. */
+  async check(reference: string) {
+    const [p] = await this.db.select().from(payouts).where(eq(payouts.reference, reference));
+    if (!p) throw new NotFoundException('No such cash-out');
+    if (p.status === 'PENDING') {
+      if (!this.paystack.configured) throw new ServiceUnavailableException('Paystack is not set up');
+      const reached = await this.checkOne(p);
+      if (!reached) throw new ServiceUnavailableException('Could not reach Paystack. Try again in a minute.');
+    }
+    const [now] = await this.db.select({ reference: payouts.reference, status: payouts.status, failureReason: payouts.failureReason })
+      .from(payouts).where(eq(payouts.reference, reference));
+    return now;
+  }
+
+  /** Returns false when Paystack could not be reached. */
+  private async checkOne(p: typeof payouts.$inferSelect) {
+    try {
+      const t = await this.paystack.verifyTransfer(p.reference);
+      await this.settle(p.reference, transferOutcome(t.status), `Paystack: ${t.status}`);
+      return true;
+    } catch (err) {
+      // Paystack has no transfer with this reference: the request never reached it.
+      const notThere = err instanceof PaystackError && err.definite;
+      if (notThere && Date.now() - p.createdAt.getTime() > 15 * 60_000) {
+        await this.settle(p.reference, 'failed', 'The transfer was never created');
       }
+      return notThere;
     }
   }
 
@@ -177,5 +196,42 @@ export class PayoutsService {
       updatedAt: payouts.updatedAt, driverId: payouts.driverId, driverName: users.name,
     }).from(payouts).innerJoin(users, eq(users.id, payouts.driverId));
     return (status ? q.where(eq(payouts.status, status)) : q).orderBy(desc(payouts.createdAt)).limit(200);
+  }
+
+  /** Totals for the admin money page. */
+  async summary() {
+    const weekAgo = new Date(Date.now() - 7 * 86400_000);
+    const byStatus = await this.db.select({
+      status: payouts.status, count: sql<number>`count(*)::int`, amount: sql<number>`coalesce(sum(${payouts.amount}),0)::int`,
+    }).from(payouts).where(gte(payouts.createdAt, weekAgo)).groupBy(payouts.status);
+    const [pending] = await this.db.select({ count: sql<number>`count(*)::int`, amount: sql<number>`coalesce(sum(${payouts.amount}),0)::int` })
+      .from(payouts).where(eq(payouts.status, 'PENDING'));
+    const owing = await this.owing();
+    const week = (s: string) => byStatus.find((r) => r.status === s) ?? { count: 0, amount: 0 };
+    return {
+      pending, paidThisWeek: week('PAID'), failedThisWeek: week('FAILED'),
+      unpaidFares: { passengers: owing.length, amount: owing.reduce((a, r) => a + r.owed, 0) },
+    };
+  }
+
+  /** Passengers whose wallet is below zero: MoMo fares they have not paid yet. */
+  async owing() {
+    const balance = sql<number>`(-sum(${ledgerEntries.amount}))::int`;
+    const rows = await this.db.select({ userId: users.id, name: users.name, phone: users.phone, owed: balance })
+      .from(ledgerAccounts)
+      .innerJoin(ledgerEntries, eq(ledgerEntries.accountId, ledgerAccounts.id))
+      .innerJoin(users, eq(users.id, ledgerAccounts.ownerId))
+      .where(eq(ledgerAccounts.type, 'PASSENGER_WALLET'))
+      .groupBy(users.id)
+      .having(sql`sum(${ledgerEntries.amount}) < 0`)
+      .orderBy(sql`sum(${ledgerEntries.amount})`)
+      .limit(200);
+    if (!rows.length) return [];
+    const last = await this.db.select({
+      passengerId: trips.passengerId, at: sql<string>`max(${trips.completedAt})`,
+    }).from(trips)
+      .where(and(eq(trips.status, 'COMPLETED'), eq(trips.paymentMethod, 'MOMO'), inArray(trips.passengerId, rows.map((r) => r.userId))))
+      .groupBy(trips.passengerId);
+    return rows.map((r) => ({ ...r, lastMomoTripAt: last.find((l) => l.passengerId === r.userId)?.at ?? null }));
   }
 }

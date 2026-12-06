@@ -257,6 +257,12 @@ async function main() {
   const owing = await call('POST', '/trips', mToken, { quoteId: qBlocked.data.options[0].quoteId, paymentMethod: 'CASH' });
   check(owing.status === 402 && owing.data.code === 'PAYMENT_DUE' && owing.data.amountDue === doneM.data.fare,
     'a passenger who owes for a MoMo trip cannot book again');
+  const mMe = await call('GET', '/me', mToken);
+  const unpaid = await call('GET', '/admin/unpaid-fares', adminToken);
+  const money = await call('GET', '/admin/money', adminToken);
+  const mRow = unpaid.data.find((r: any) => r.userId === mMe.data.id);
+  check(mRow?.owed === doneM.data.fare && !!mRow.lastMomoTripAt && money.data.unpaidFares.amount >= doneM.data.fare,
+    'admins see unpaid MoMo fares');
   const payDue = await call('POST', '/payments/outstanding', mToken, { tripId: tm.data.id });
   await call('POST', `/payments/dev/confirm/${payDue.data.reference}`, mToken);
   const paidView = await call('GET', `/trips/${tm.data.id}`, mToken);
@@ -288,6 +294,9 @@ async function main() {
     const adminList = await call('GET', '/admin/payouts?status=PAID', adminToken);
     const notAdmin = await call('GET', '/admin/payouts', dToken);
     check(adminList.data.some((p: any) => p.reference === ref) && notAdmin.status === 403, 'admins see cash-outs');
+    const checked = await call('POST', `/admin/payouts/${ref}/check`, adminToken);
+    const missing = await call('POST', '/admin/payouts/apx-po-nope/check', adminToken);
+    check(checked.data.status === 'PAID' && missing.status === 404, 'admins can re-check a cash-out');
     if (process.env.PAYSTACK_SECRET_KEY) {
       const body = JSON.stringify({ event: 'transfer.reversed', data: { reference: ref, reason: 'Wallet closed' } });
       const sign = (b: string) => createHmac('sha512', process.env.PAYSTACK_SECRET_KEY!).update(b).digest('hex');
