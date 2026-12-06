@@ -236,6 +236,8 @@ In development without these settings, `checkoutUrl` is `null` and the apps offe
 | GET | `/trips/active`, `/trips?serviceType&from&to&before`, `/trips/:id` | passenger, driver |
 | POST | `/trips/:id/cancel`, `/rate`, `/sos`, `/call` | passenger, driver |
 | POST | `/trips/:id/route`, `/share` | passenger |
+| GET | `/trips/scheduled` | passenger (upcoming scheduled rides) |
+| POST | `/trips/:id/reschedule` | passenger (new time, same price) |
 | POST | `/trips/:id/accept`, `/decline`, `/arrive`, `/start`, `/complete` | driver |
 | GET | `/share/:token` | public |
 | GET/POST | `/wallet`, `/wallet/topup`, `/payments/:reference` | passenger, driver |

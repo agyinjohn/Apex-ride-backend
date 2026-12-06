@@ -234,6 +234,27 @@ async function main() {
   const wallet = await call('GET', '/wallet', pToken);
   check(done2.data.paymentMethod === 'WALLET' && wallet.data.balance === 20000 - done2.data.fare, 'wallet trip debits the passenger');
 
+  // --- Scheduled rides: list, move, cancel ---
+  {
+    const sp = await login(`+23320${Math.floor(1_000_000 + Math.random() * 8_999_999)}`, 'passenger');
+    const sq = await call('POST', '/quotes', sp, { pickup: OSU, dropoff: ACCRA_MALL });
+    const inAnHour = new Date(Date.now() + 3600_000).toISOString();
+    const sched = await call('POST', '/trips', sp, { quoteId: sq.data.options[0].quoteId, paymentMethod: 'CASH', scheduledFor: inAnHour });
+    const list = await call('GET', '/trips/scheduled', sp);
+    check(sched.data.status === 'SCHEDULED' && list.data.length === 1 && list.data[0].id === sched.data.id,
+      'a scheduled ride is listed as upcoming');
+    const later = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const moved = await call('POST', `/trips/${sched.data.id}/reschedule`, sp, { scheduledFor: later });
+    const tooSoon = await call('POST', `/trips/${sched.data.id}/reschedule`, sp, { scheduledFor: new Date(Date.now() + 5 * 60_000).toISOString() });
+    const notMine = await call('POST', `/trips/${sched.data.id}/reschedule`, pToken, { scheduledFor: later });
+    check(moved.status === 201 && moved.data.scheduledFor === later && moved.data.fare === sched.data.fare && tooSoon.status === 400 && notMine.status === 404,
+      'a scheduled ride can be moved, keeping its price');
+    await call('POST', `/trips/${sched.data.id}/cancel`, sp, { reason: 'plans changed' });
+    const after = await call('GET', '/trips/scheduled', sp);
+    const movedAgain = await call('POST', `/trips/${sched.data.id}/reschedule`, sp, { scheduledFor: later });
+    check(after.data.length === 0 && movedAgain.status === 400, 'a cancelled scheduled ride leaves the list and cannot be moved');
+  }
+
   // --- Delivery: recipient details, and a drop-off code texted to the recipient ---
   {
     const mDriver = await login('+233200000006', 'driver'); // seeded motorbike courier

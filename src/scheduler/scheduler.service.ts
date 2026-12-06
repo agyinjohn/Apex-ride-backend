@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
-import { and, eq, lte } from 'drizzle-orm';
+import { and, eq, gt, lte } from 'drizzle-orm';
 import Redis from 'ioredis';
 import { DB, Database } from '../db/db.module';
 import { REDIS } from '../common/redis.module';
@@ -10,8 +10,10 @@ import { RealtimeService } from '../realtime/realtime.service';
 import { TripViewService } from '../trips/trip-view.service';
 import { DispatchService } from '../dispatch/dispatch.service';
 import { transition } from '../trips/trip-state';
+import { PushService } from '../notifications/push.service';
 
 const DISPATCH_LEAD_MS = 10 * 60_000;
+const REMIND_BEFORE_MS = 40 * 60_000;
 const SILENT_DRIVER_MS = 3 * 60_000; // assigned driver with no GPS for this long is replaced
 
 @Injectable()
@@ -25,6 +27,7 @@ export class SchedulerService {
     private readonly locations: LocationService,
     private readonly realtime: RealtimeService,
     private readonly views: TripViewService,
+    private readonly push: PushService,
   ) {}
 
   /**
@@ -74,6 +77,25 @@ export class SchedulerService {
         this.dispatch.start(t.id);
         await this.dispatch.broadcast(t);
       }
+    }
+  }
+
+  /** Reminds the passenger about 40 minutes before a scheduled ride, so they can change or cancel it. */
+  @Interval(60_000)
+  async remindScheduledTrips() {
+    if (!(await this.redis.set('lock:remind', '1', 'EX', 55, 'NX'))) return;
+    const now = Date.now();
+    const soon = await this.db.select().from(trips).where(and(eq(trips.status, 'SCHEDULED'),
+      gt(trips.scheduledFor, new Date(now + DISPATCH_LEAD_MS)), lte(trips.scheduledFor, new Date(now + REMIND_BEFORE_MS))));
+    for (const t of soon) {
+      // Keyed by the time, so a ride moved to a new time is reminded again.
+      if (!(await this.redis.set(`remind:${t.id}:${+t.scheduledFor!}`, '1', 'EX', 86400, 'NX'))) continue;
+      const time = t.scheduledFor!.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Africa/Accra' });
+      this.push.notify(t.passengerId, 'PASSENGER', {
+        title: `Your ride at ${time}`,
+        body: `To ${t.dropoffAddress.split(',')[0]}. We start finding your driver 10 minutes before. Tap to change or cancel.`,
+        channel: 'trips', data: { type: 'scheduled', tripId: t.id },
+      });
     }
   }
 

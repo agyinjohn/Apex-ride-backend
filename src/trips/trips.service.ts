@@ -38,6 +38,11 @@ function tripCode() {
   return Array.from({ length: 6 }, () => alphabet[randomInt(alphabet.length)]).join('');
 }
 
+function checkScheduleTime(at: Date) {
+  if (isNaN(+at) || +at < Date.now() + MIN_SCHEDULE_LEAD_MS) throw new BadRequestException('Schedule at least 20 minutes ahead');
+  if (+at > Date.now() + MAX_SCHEDULE_AHEAD_MS) throw new BadRequestException('Rides can be scheduled up to 30 days ahead');
+}
+
 @Injectable()
 export class TripsService {
   constructor(
@@ -56,12 +61,7 @@ export class TripsService {
 
   async request(passengerId: string, input: RequestTripInput) {
     const scheduledFor = input.scheduledFor ? new Date(input.scheduledFor) : null;
-    if (scheduledFor && (isNaN(+scheduledFor) || +scheduledFor < Date.now() + MIN_SCHEDULE_LEAD_MS)) {
-      throw new BadRequestException('Schedule at least 20 minutes ahead');
-    }
-    if (scheduledFor && +scheduledFor > Date.now() + MAX_SCHEDULE_AHEAD_MS) {
-      throw new BadRequestException('Rides can be scheduled up to 30 days ahead');
-    }
+    if (scheduledFor) checkScheduleTime(scheduledFor);
 
     const trip = await this.db.transaction(async (tx) => {
       // Serialise requests per passenger, so a double tap cannot create two trips.
@@ -127,6 +127,26 @@ export class TripsService {
 
     if (trip.status === 'SEARCHING') this.dispatch.start(trip.id);
     return this.views.view(trip, 'PASSENGER');
+  }
+
+  /** The passenger's upcoming scheduled rides, soonest first. */
+  async scheduled(passengerId: string) {
+    const rows = await this.db.select().from(trips)
+      .where(and(eq(trips.passengerId, passengerId), eq(trips.status, 'SCHEDULED')))
+      .orderBy(asc(trips.scheduledFor)).limit(20);
+    return Promise.all(rows.map((t) => this.views.view(t, 'PASSENGER')));
+  }
+
+  /** Moves a scheduled ride to another time. The price stays as booked. */
+  async reschedule(passengerId: string, tripId: string, when: string) {
+    await this.authorized({ sub: passengerId, role: 'PASSENGER' }, tripId);
+    const at = new Date(when);
+    checkScheduleTime(at);
+    const [t] = await this.db.update(trips).set({ scheduledFor: at, version: sql`${trips.version} + 1` })
+      .where(and(eq(trips.id, tripId), eq(trips.status, 'SCHEDULED'))).returning();
+    if (!t) throw new BadRequestException('This ride has already started or was cancelled');
+    await this.db.insert(tripEvents).values({ tripId, type: 'rescheduled', actorId: passengerId, data: { scheduledFor: at.toISOString() } });
+    return this.views.view(t, 'PASSENGER');
   }
 
   async cancel(user: AuthUser, tripId: string, reason?: string) {

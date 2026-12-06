@@ -21,6 +21,9 @@ class RequestTripDto {
   @IsOptional() @IsISO8601() scheduledFor?: string;
   @IsOptional() @ValidateNested() @Type(() => DeliveryDto) delivery?: DeliveryDto;
 }
+class RescheduleDto {
+  @IsISO8601() scheduledFor: string;
+}
 class CompleteDto {
   @IsOptional() @Matches(/^(\d{4}|DEMO)$/) pin?: string;
 }
@@ -66,6 +69,18 @@ export class TripsController {
   @Get('active')
   active(@CurrentUser() u: AuthUser) {
     return this.trips.active(u);
+  }
+
+  @Get('scheduled')
+  @Roles('PASSENGER')
+  scheduled(@CurrentUser() u: AuthUser) {
+    return this.trips.scheduled(u.sub);
+  }
+
+  @Post(':id/reschedule')
+  @Roles('PASSENGER')
+  reschedule(@CurrentUser() u: AuthUser, @Id() id: string, @Body() dto: RescheduleDto) {
+    return this.trips.reschedule(u.sub, id, dto.scheduledFor);
   }
 
   @Get()
