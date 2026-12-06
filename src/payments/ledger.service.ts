@@ -1,0 +1,116 @@
+import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { DB, Database, Tx } from '../db/db.module';
+import { ledgerAccounts, ledgerEntries, ledgerTransactions, Trip } from '../db/schema';
+
+type AccountType = (typeof ledgerAccounts.$inferSelect)['type'];
+
+export const COMMISSION_RATE = 0.2;
+
+/**
+ * Double-entry ledger. Sign convention: an account's balance is the sum of its entries.
+ * Wallet balances are what the platform owes the user (a negative driver balance means
+ * the driver owes commission collected in cash). Every transaction sums to zero.
+ */
+@Injectable()
+export class LedgerService {
+  constructor(@Inject(DB) private readonly db: Database) {}
+
+  async account(tx: Tx | Database, ownerId: string | null, type: AccountType): Promise<string> {
+    const where = and(ownerId ? eq(ledgerAccounts.ownerId, ownerId) : isNull(ledgerAccounts.ownerId), eq(ledgerAccounts.type, type));
+    const [found] = await tx.select({ id: ledgerAccounts.id }).from(ledgerAccounts).where(where);
+    if (found) return found.id;
+    const [created] = await tx.insert(ledgerAccounts).values({ ownerId, type }).onConflictDoNothing().returning({ id: ledgerAccounts.id });
+    if (created) return created.id;
+    const [again] = await tx.select({ id: ledgerAccounts.id }).from(ledgerAccounts).where(where);
+    return again.id;
+  }
+
+  async balance(tx: Tx | Database, accountId: string): Promise<number> {
+    const [r] = await tx.select({ s: sql<string>`coalesce(sum(${ledgerEntries.amount}), 0)` })
+      .from(ledgerEntries).where(eq(ledgerEntries.accountId, accountId));
+    return Number(r.s);
+  }
+
+  /** Posts a balanced transaction. Returns false if `reference` was already posted (idempotent). */
+  async post(tx: Tx, reference: string, description: string, lines: { accountId: string; amount: number }[], tripId?: string) {
+    const sum = lines.reduce((s, l) => s + l.amount, 0);
+    if (sum !== 0) throw new Error(`Unbalanced ledger transaction ${reference}: ${sum}`);
+    const [t] = await tx.insert(ledgerTransactions).values({ reference, description, tripId })
+      .onConflictDoNothing().returning({ id: ledgerTransactions.id });
+    if (!t) return false;
+    const nonZero = lines.filter((l) => l.amount !== 0);
+    if (nonZero.length) await tx.insert(ledgerEntries).values(nonZero.map((l) => ({ ...l, transactionId: t.id })));
+    return true;
+  }
+
+  async walletBalance(userId: string, type: 'PASSENGER_WALLET' | 'DRIVER_WALLET') {
+    return this.balance(this.db, await this.account(this.db, userId, type));
+  }
+
+  async statement(userId: string, type: 'PASSENGER_WALLET' | 'DRIVER_WALLET', limit = 30) {
+    const accountId = await this.account(this.db, userId, type);
+    const rows = await this.db.select({
+      amount: ledgerEntries.amount, description: ledgerTransactions.description,
+      tripId: ledgerTransactions.tripId, at: ledgerEntries.createdAt,
+    }).from(ledgerEntries)
+      .innerJoin(ledgerTransactions, eq(ledgerTransactions.id, ledgerEntries.transactionId))
+      .where(eq(ledgerEntries.accountId, accountId))
+      .orderBy(desc(ledgerEntries.createdAt)).limit(limit);
+    return { balance: await this.balance(this.db, accountId), currency: 'GHS', entries: rows };
+  }
+
+  /**
+   * Splits a completed trip's fare between driver and platform.
+   *  CASH:   driver keeps the cash; driver wallet is debited the commission.
+   *  WALLET: passenger wallet pays the full fare; driver gets fare minus commission.
+   *  MOMO:   provider collected the fare; driver gets fare minus commission.
+   * Takes a row lock on the passenger wallet so two settlements cannot overspend it.
+   */
+  async settleTrip(tx: Tx, trip: Trip, fare: number): Promise<{ commission: number; method: Trip['paymentMethod'] }> {
+    const commission = Math.round(fare * COMMISSION_RATE);
+    const driverAcc = await this.account(tx, trip.driverId!, 'DRIVER_WALLET');
+    const platformAcc = await this.account(tx, null, 'PLATFORM_REVENUE');
+    let method = trip.paymentMethod;
+
+    if (method === 'WALLET') {
+      const walletAcc = await this.account(tx, trip.passengerId, 'PASSENGER_WALLET');
+      await tx.execute(sql`select id from ledger_accounts where id = ${walletAcc} for update`);
+      if ((await this.balance(tx, walletAcc)) < fare) method = 'CASH'; // not enough funds: collect cash instead
+      else {
+        await this.post(tx, `trip:${trip.id}:settle`, `Trip ${trip.code}`, [
+          { accountId: walletAcc, amount: -fare },
+          { accountId: driverAcc, amount: fare - commission },
+          { accountId: platformAcc, amount: commission },
+        ], trip.id);
+        return { commission, method };
+      }
+    }
+
+    if (method === 'MOMO') {
+      const providerAcc = await this.account(tx, null, 'PAYMENT_PROVIDER');
+      await this.post(tx, `trip:${trip.id}:settle`, `Trip ${trip.code} (MoMo)`, [
+        { accountId: providerAcc, amount: -fare },
+        { accountId: driverAcc, amount: fare - commission },
+        { accountId: platformAcc, amount: commission },
+      ], trip.id);
+      return { commission, method };
+    }
+
+    await this.post(tx, `trip:${trip.id}:settle`, `Trip ${trip.code} commission (cash)`, [
+      { accountId: driverAcc, amount: -commission },
+      { accountId: platformAcc, amount: commission },
+    ], trip.id);
+    return { commission, method: 'CASH' };
+  }
+
+  async creditTopUp(tx: Tx, userId: string, reference: string, amount: number) {
+    if (amount <= 0) throw new BadRequestException('Invalid amount');
+    const walletAcc = await this.account(tx, userId, 'PASSENGER_WALLET');
+    const providerAcc = await this.account(tx, null, 'PAYMENT_PROVIDER');
+    return this.post(tx, `topup:${reference}`, 'Wallet top-up', [
+      { accountId: providerAcc, amount: -amount },
+      { accountId: walletAcc, amount },
+    ]);
+  }
+}

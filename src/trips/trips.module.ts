@@ -1,0 +1,16 @@
+import { Module } from '@nestjs/common';
+import { DispatchModule } from '../dispatch/dispatch.module';
+import { MapsModule } from '../maps/maps.module';
+import { PaymentsModule } from '../payments/payments.module';
+import { PricingModule } from '../pricing/pricing.module';
+import { RealtimeModule } from '../realtime/realtime.module';
+import { ShareController, TripsController } from './trips.controller';
+import { TripsService } from './trips.service';
+
+@Module({
+  imports: [DispatchModule, PricingModule, PaymentsModule, MapsModule, RealtimeModule],
+  controllers: [TripsController, ShareController],
+  providers: [TripsService],
+  exports: [TripsService],
+})
+export class TripsModule {}

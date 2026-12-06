@@ -1,0 +1,38 @@
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Interval } from '@nestjs/schedule';
+import { and, eq, lte } from 'drizzle-orm';
+import Redis from 'ioredis';
+import { DB, Database } from '../db/db.module';
+import { REDIS } from '../common/redis.module';
+import { trips } from '../db/schema';
+import { DispatchService } from '../dispatch/dispatch.service';
+import { transition } from '../trips/trip-state';
+
+const DISPATCH_LEAD_MS = 10 * 60_000;
+
+@Injectable()
+export class SchedulerService {
+  private readonly log = new Logger(SchedulerService.name);
+
+  constructor(
+    @Inject(DB) private readonly db: Database,
+    @Inject(REDIS) private readonly redis: Redis,
+    private readonly dispatch: DispatchService,
+  ) {}
+
+  /** Starts dispatch for scheduled rides 10 minutes before pickup. One instance runs it at a time. */
+  @Interval(30_000)
+  async releaseScheduledTrips() {
+    if (!(await this.redis.set('lock:scheduler', '1', 'EX', 25, 'NX'))) return;
+    const due = await this.db.select({ id: trips.id }).from(trips)
+      .where(and(eq(trips.status, 'SCHEDULED'), lte(trips.scheduledFor, new Date(Date.now() + DISPATCH_LEAD_MS))));
+    for (const { id } of due) {
+      const t = await transition(this.db, id, ['SCHEDULED'], 'SEARCHING', { requestedAt: new Date() }).catch(() => null);
+      if (t) {
+        this.log.log(`Releasing scheduled trip ${t.code}`);
+        this.dispatch.start(t.id);
+        await this.dispatch.broadcast(t);
+      }
+    }
+  }
+}

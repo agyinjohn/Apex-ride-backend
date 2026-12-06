@@ -1,0 +1,57 @@
+{
+  "name": "apex-ride-backend",
+  "version": "0.1.0",
+  "description": "Apex Ride backend: ride-hailing API, dispatch and realtime",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/main.js",
+    "dev": "tsc -p tsconfig.json && (tsc -p tsconfig.json -w --preserveWatchOutput > /dev/null & node --watch dist/main.js)",
+    "db:migrate": "tsx src/db/migrate.ts",
+    "db:deploy": "prisma migrate deploy",
+    "db:seed": "tsx src/db/seed.ts",
+    "simulate": "tsx scripts/simulate-drivers.ts",
+    "e2e": "tsx scripts/e2e.ts",
+    "db:generate": "drizzle-kit generate"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/agyinjohn/apex-ride-backend.git"
+  },
+  "license": "UNLICENSED",
+  "bugs": {
+    "url": "https://github.com/agyinjohn/apex-ride-backend/issues"
+  },
+  "homepage": "https://github.com/agyinjohn/apex-ride-backend#readme",
+  "dependencies": {
+    "@nestjs/common": "^10.4.22",
+    "@nestjs/config": "^3.3.0",
+    "@nestjs/core": "^10.4.22",
+    "@nestjs/jwt": "^10.2.0",
+    "@nestjs/platform-express": "^10.4.22",
+    "@nestjs/platform-socket.io": "^10.4.22",
+    "@nestjs/schedule": "^4.1.2",
+    "@nestjs/websockets": "^10.4.22",
+    "@socket.io/redis-adapter": "^8.3.0",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.15.1",
+    "dotenv": "^18.0.10",
+    "drizzle-orm": "^0.45.4",
+    "ioredis": "^6.1.1",
+    "pg": "^8.23.1",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "socket.io": "^4.8.4"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "drizzle-kit": "^0.31.11",
+    "socket.io-client": "^4.8.4",
+    "ts-node": "^10.9.2",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3"
+  },
+  "private": true
+}

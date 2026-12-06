@@ -1,0 +1,52 @@
+import 'dotenv/config';
+import 'reflect-metadata';
+import { Logger, ValidationPipe } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { IoAdapter } from '@nestjs/platform-socket.io';
+import { createAdapter } from '@socket.io/redis-adapter';
+import Redis from 'ioredis';
+import type { ServerOptions } from 'socket.io';
+import { AppModule } from './app.module';
+
+/** Socket.IO over Redis pub/sub, so events reach users connected to any API instance. */
+class RedisIoAdapter extends IoAdapter {
+  private adapter?: ReturnType<typeof createAdapter>;
+
+  async connect() {
+    const pub = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379');
+    const sub = pub.duplicate();
+    this.adapter = createAdapter(pub, sub);
+  }
+
+  createIOServer(port: number, options?: ServerOptions) {
+    const server = super.createIOServer(port, options);
+    if (this.adapter) server.adapter(this.adapter);
+    return server;
+  }
+}
+
+function checkConfig() {
+  const secret = process.env.JWT_SECRET ?? '';
+  if (process.env.NODE_ENV === 'production' && (secret.length < 32 || secret.startsWith('change-me'))) {
+    throw new Error('JWT_SECRET must be a long random value in production');
+  }
+  if (!secret) throw new Error('JWT_SECRET is required');
+}
+
+async function bootstrap() {
+  checkConfig();
+  const app = await NestFactory.create(AppModule, { rawBody: true });
+  app.enableCors({ origin: (process.env.CORS_ORIGINS ?? '').split(',').filter(Boolean), credentials: true });
+  app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
+  app.enableShutdownHooks();
+
+  const io = new RedisIoAdapter(app);
+  await io.connect();
+  app.useWebSocketAdapter(io);
+
+  const port = Number(process.env.PORT ?? 3000);
+  await app.listen(port);
+  Logger.log(`Apex Ride API listening on :${port}`, 'Bootstrap');
+}
+
+bootstrap();
