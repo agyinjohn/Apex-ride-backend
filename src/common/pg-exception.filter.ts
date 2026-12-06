@@ -13,6 +13,7 @@ const PG_CODES: Record<string, { status: number; message: string }> = {
 const CONSTRAINT_MESSAGES: Record<string, string> = {
   vehicles_plate_unique: 'This number plate is already registered to another driver',
   promotions_code_unique: 'A promotion with this code already exists',
+  payouts_one_pending_uq: 'You already have a cash-out on the way. Wait for it to finish.',
   trips_one_active_per_passenger: 'You already have a trip in progress',
   trips_one_active_per_driver: 'You already have an active trip',
 };

@@ -92,7 +92,7 @@ Amounts are integer **pesewas**. The ledger is **double-entry**: every transacti
 |---|---|
 | Cash | driver wallet -commission, platform +commission (the driver owes commission) |
 | Wallet | passenger wallet -fare, driver wallet +80%, platform +20% |
-| MoMo | payment provider -fare, driver wallet +80%, platform +20% |
+| MoMo | passenger wallet -fare, driver wallet +80%, platform +20%; the passenger then pays the amount due by MoMo (provider -amount, passenger wallet +amount) |
 
 Wallet top-ups and driver fee payments are credited only when Paystack confirms them: the **signed webhook** (HMAC-SHA512 over the raw body) or the API's own verify call to Paystack. Processing is idempotent. A payment whose amount does not match is marked `FAILED` and never credited.
 
@@ -152,13 +152,13 @@ Seven simulated drivers go online around Accra. They accept trips, drive to the 
 npm run e2e
 ```
 
-It runs 62 end-to-end checks against the running API, covering auth hardening, quotes, dispatch, double-accept and double-request protection, pending offers, privacy, PIN, route edits, ledger balance, wallet, driver fee payments, push token registration, webhooks, cancellation, promotions, suspension, admin validation and stuck-trip handling. Set `PAYSTACK_SECRET_KEY` to any value to include the signed-webhook check.
+It runs 70 end-to-end checks against the running API, covering auth hardening, quotes, dispatch, double-accept and double-request protection, pending offers, privacy, PIN, route edits, ledger balance, wallet, driver fee payments, MoMo trip payment, driver cash-outs, push token registration, webhooks, cancellation, promotions, suspension, admin validation and stuck-trip handling. Set `PAYSTACK_SECRET_KEY` to any value to include the signed-webhook check.
 
 ```bash
 npm test
 ```
 
-Unit tests for the SMS providers, Firebase push (token signing, message format, removing dead tokens) and trip notification wording. The network is stubbed, so they need no keys and no running API.
+Unit tests for the SMS providers, Firebase push (token signing, message format, removing dead tokens), trip notification wording and driver cash-outs. The network is stubbed, so they need no keys and no running API. The cash-out tests use the local database (run `npm run db:migrate` first) to check every money path: sent, refused, no answer then checked, never created, OTP required, reversed twice.
 
 The OTP limit (3 codes per number per 10 minutes) also applies to the test's seeded driver and admin. To run the suite several times in a row, clear the counters first: `redis-cli --scan --pattern 'otp:*' | xargs redis-cli del`.
 
@@ -199,6 +199,23 @@ Set `PAYSTACK_SECRET_KEY` and `PAYSTACK_PLACEHOLDER_EMAIL_DOMAIN`, and point the
 
 - Passengers top up their wallet (GH₵5 to GH₵5,000).
 - Drivers pay the Apex fees they owe from cash trips, up to the amount owed. Paying brings them back under `DRIVER_MAX_DEBT` so they get offers again.
+- MoMo trips: at drop-off the fare is charged to the passenger's Apex balance (any credit there is used first). The trip view returns `amountDue`, and `POST /payments/outstanding` opens a checkout for it. Until it is paid, `POST /trips` answers 402 with `code: PAYMENT_DUE` and `amountDue`. The driver is credited at drop-off either way; unpaid MoMo fares are the platform's risk.
+
+### Driver cash-outs (Paystack Transfers)
+
+Drivers earn a positive balance from wallet and MoMo trips and cash it out to their own MoMo wallet:
+
+1. `PUT /drivers/me/payout-account` with `network` (`MTN`, `TELECEL`, `AIRTELTIGO`), `number` and the name on the wallet.
+2. `POST /drivers/me/payouts` with an amount from `PAYOUT_MIN` (default GH₵10) up to the balance. One cash-out at a time.
+
+The balance is debited when the driver asks. Then:
+- If Paystack refuses the transfer, the money goes straight back.
+- If Paystack does not answer, the cash-out stays pending (the money may have gone). Every 2 minutes the API asks Paystack about cash-outs pending for more than 3 minutes, and refunds one only when Paystack confirms the transfer never existed (after 15 minutes).
+- `transfer.success`, `transfer.failed` and `transfer.reversed` webhooks settle it too; a reversal after payment refunds the driver. Every outcome is applied once.
+
+In Paystack: turn on Transfers, **turn off the transfer OTP** (Settings, Preferences), fund the Paystack balance, and send transfer events to the same webhook URL. Mobile Money bank codes come from Paystack's own list (`GET /bank?currency=GHS&type=mobile_money`), and account numbers are sent in local form (`024…`). In development without Paystack, cash-outs are marked paid at once.
+
+`GET /admin/payouts?status=` lists cash-outs for operations.
 
 `POST /wallet/topup` returns a Paystack `checkoutUrl` (MoMo or card). The app opens it, then polls `GET /payments/:reference`, which asks Paystack about pending payments, so the wallet updates even if the webhook is late. Money is credited once, only for the exact amount requested, whichever arrives first. The app also gets a `wallet:updated` socket event.
 
@@ -220,6 +237,8 @@ In development without these settings, `checkoutUrl` is `null` and the apps offe
 | POST | `/trips/:id/accept`, `/decline`, `/arrive`, `/start`, `/complete` | driver |
 | GET | `/share/:token` | public |
 | GET/POST | `/wallet`, `/wallet/topup`, `/payments/:reference` | passenger, driver |
+| POST | `/payments/outstanding` | passenger (pay MoMo trips) |
+| GET/PUT/POST | `/drivers/me/payouts`, `/drivers/me/payout-account` | driver (cash-outs) |
 | POST | `/payments/webhook/paystack` | Paystack (signed) |
 | POST/DELETE | `/me/devices` | passenger, driver (push tokens) |
 | GET/PUT/POST | `/drivers/me`, `/vehicle`, `/online`, `/offline`, `/earnings`, `/offer` | driver |
@@ -239,10 +258,9 @@ Socket.IO (`auth: { token }`):
 
 ## Roadmap
 
-- Paystack MoMo charge at trip end (MoMo trips are currently settled as if collected)
 - Masked calling via a voice provider
 - PostGIS service areas and H3 surge zones
 - Driver document upload and KYC checks
 - Cancellation fees and no-show handling
-- Driver payouts (MoMo transfers)
+- Admin screen for cash-outs and passengers' unpaid MoMo fares
 - Rate limiting at the edge (Cloudflare or Nginx) and per-user API limits

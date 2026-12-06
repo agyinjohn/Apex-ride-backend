@@ -234,6 +234,74 @@ async function main() {
   const wallet = await call('GET', '/wallet', pToken);
   check(done2.data.paymentMethod === 'WALLET' && wallet.data.balance === 20000 - done2.data.fare, 'wallet trip debits the passenger');
 
+  // --- MoMo trip: charged to the passenger's balance at drop-off, then paid by MoMo ---
+  const mPhone = `+23324${Math.floor(1_000_000 + Math.random() * 8_999_999)}`;
+  const mToken = await login(mPhone, 'passenger');
+  const driverBefore = (await call('GET', '/wallet', dToken)).data.balance;
+  const qm = await call('POST', '/quotes', mToken, { pickup: OSU, dropoff: MAKOLA });
+  const offerMP = waitFor(dSock, 'trip:offer');
+  const tm = await call('POST', '/trips', mToken, { quoteId: qm.data.options[0].quoteId, paymentMethod: 'MOMO' });
+  await offerMP;
+  await call('POST', `/trips/${tm.data.id}/accept`, dToken);
+  await call('POST', `/trips/${tm.data.id}/arrive`, dToken);
+  const vm = await call('GET', `/trips/${tm.data.id}`, mToken);
+  await call('POST', `/trips/${tm.data.id}/start`, dToken, { pin: vm.data.pickupPin });
+  const doneM = await call('POST', `/trips/${tm.data.id}/complete`, dToken);
+  const afterM = await call('GET', `/trips/${tm.data.id}`, mToken);
+  const mWallet = await call('GET', '/wallet', mToken);
+  const driverAfter = (await call('GET', '/wallet', dToken)).data.balance;
+  check(afterM.data.amountDue === doneM.data.fare && mWallet.data.owes === doneM.data.fare,
+    'a MoMo trip leaves the fare to pay after drop-off');
+  check(driverAfter - driverBefore === doneM.data.fare - doneM.data.commission, 'the driver is credited for a MoMo trip at once');
+  const qBlocked = await call('POST', '/quotes', mToken, { pickup: OSU, dropoff: ACCRA_MALL });
+  const owing = await call('POST', '/trips', mToken, { quoteId: qBlocked.data.options[0].quoteId, paymentMethod: 'CASH' });
+  check(owing.status === 402 && owing.data.code === 'PAYMENT_DUE' && owing.data.amountDue === doneM.data.fare,
+    'a passenger who owes for a MoMo trip cannot book again');
+  const payDue = await call('POST', '/payments/outstanding', mToken, { tripId: tm.data.id });
+  await call('POST', `/payments/dev/confirm/${payDue.data.reference}`, mToken);
+  const paidView = await call('GET', `/trips/${tm.data.id}`, mToken);
+  const nothingDue = await call('POST', '/payments/outstanding', mToken, {});
+  check(payDue.data.amount === doneM.data.fare && paidView.data.amountDue === 0 && nothingDue.status === 400,
+    'paying the MoMo amount clears it');
+  const unblocked = await call('POST', '/trips', mToken, { quoteId: qBlocked.data.options[0].quoteId, paymentMethod: 'CASH' });
+  check(unblocked.status === 201, 'the passenger can book again once paid');
+  if (unblocked.status === 201) await call('POST', `/trips/${unblocked.data.id}/cancel`, mToken, { reason: 'test' });
+
+  // --- Driver cash-outs to MoMo ---
+  const newDriver = await login(`+23320${Math.floor(1_000_000 + Math.random() * 8_999_999)}`, 'driver');
+  const noAccount = await call('POST', '/drivers/me/payouts', newDriver, { amount: 1000 });
+  const badNetwork = await call('PUT', '/drivers/me/payout-account', dToken, { network: 'MPESA', number: '0241234567', name: 'Yaw Boateng' });
+  const badNumber = await call('PUT', '/drivers/me/payout-account', dToken, { network: 'MTN', number: '0991234567', name: 'Yaw Boateng' });
+  const acct = await call('PUT', '/drivers/me/payout-account', dToken, { network: 'MTN', number: '024 123 4567', name: 'Yaw Boateng' });
+  check(badNetwork.status === 400 && badNumber.status === 400 && acct.data.account?.number === '+233241234567',
+    'driver sets a MoMo number for cash-outs');
+  const available = acct.data.available as number;
+  const belowMin = await call('POST', '/drivers/me/payouts', dToken, { amount: 500 });
+  const tooBig = await call('POST', '/drivers/me/payouts', dToken, { amount: available + 100 });
+  check(noAccount.status === 400 && /MoMo number/.test(noAccount.data.message) && belowMin.status === 400 && tooBig.status === 400,
+    'cash-outs need a MoMo number, the minimum, and enough balance');
+  if (available >= 1000) {
+    const out = await call('POST', '/drivers/me/payouts', dToken, { amount: 1000 });
+    const ref = out.data.payouts?.[0]?.reference;
+    check(out.data.payouts[0].status === 'PAID' && out.data.balance === acct.data.balance - 1000,
+      'a cash-out is taken from the driver balance');
+    const adminList = await call('GET', '/admin/payouts?status=PAID', adminToken);
+    const notAdmin = await call('GET', '/admin/payouts', dToken);
+    check(adminList.data.some((p: any) => p.reference === ref) && notAdmin.status === 403, 'admins see cash-outs');
+    if (process.env.PAYSTACK_SECRET_KEY) {
+      const body = JSON.stringify({ event: 'transfer.reversed', data: { reference: ref, reason: 'Wallet closed' } });
+      const sign = (b: string) => createHmac('sha512', process.env.PAYSTACK_SECRET_KEY!).update(b).digest('hex');
+      const post = (b: string) => fetch(`${API}/payments/webhook/paystack`, {
+        method: 'POST', body: b, headers: { 'content-type': 'application/json', 'x-paystack-signature': sign(b) },
+      });
+      await post(body);
+      await post(body); // Paystack retries: must not refund twice
+      const back = await call('GET', '/drivers/me/payouts', dToken);
+      check(back.data.balance === acct.data.balance && back.data.payouts[0].status === 'FAILED',
+        'a reversed cash-out returns the money once');
+    }
+  }
+
   // --- Cancellation ---
   const q3 = await call('POST', '/quotes', pToken, { pickup: OSU, dropoff: ACCRA_MALL });
   const offer3P = waitFor(dSock, 'trip:offer');

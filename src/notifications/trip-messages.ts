@@ -8,6 +8,8 @@ export interface TripForPush {
   status: Status;
   serviceType: 'RIDE' | 'DELIVERY';
   fare: number;
+  paymentMethod?: string;
+  amountDue?: number;
   pickup: { address: string };
   dropoff: { address: string };
   cancelledBy: string | null;
@@ -48,6 +50,12 @@ export function tripPushes(prev: Status | null, t: TripForPush, previousDriverId
       // A passenger is in the car already; a sender is not, so tell them the parcel left.
       return delivery ? { passenger: forPassenger('Your parcel is on its way', `Heading to ${place(t.dropoff.address)}`) } : {};
     case 'COMPLETED':
+      if (t.amountDue) {
+        return { passenger: forPassenger(
+          delivery ? 'Parcel delivered' : `You've arrived · ${ghs(t.fare)}`,
+          `Tap to pay ${ghs(t.amountDue)} by MoMo.`,
+        ) };
+      }
       return { passenger: forPassenger(
         delivery ? 'Parcel delivered' : `You've arrived · ${ghs(t.fare)}`,
         delivery ? `Delivered to ${place(t.dropoff.address)} · ${ghs(t.fare)}. Tap to rate ${driver}.` : `Thanks for riding with Apex. Tap to rate ${driver}.`,

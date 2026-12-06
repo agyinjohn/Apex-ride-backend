@@ -2,7 +2,7 @@ import {
   BadRequestException, Body, Controller, ForbiddenException, Get, Headers, HttpCode, Inject, NotFoundException,
   Logger, Param, Post, Req, ServiceUnavailableException, UnauthorizedException,
 } from '@nestjs/common';
-import { IsInt, Max, Min } from 'class-validator';
+import { IsInt, IsOptional, IsUUID, Max, Min } from 'class-validator';
 import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import { and, eq } from 'drizzle-orm';
 import type { Request } from 'express';
@@ -13,7 +13,12 @@ import { RealtimeService } from '../realtime/realtime.service';
 import { PushService } from '../notifications/push.service';
 import { driverMaxDebt, LedgerService } from './ledger.service';
 import { PaystackService } from './paystack.service';
+import { PayoutsService } from './payouts.service';
 import { isDevEnv } from '../common/env';
+
+class PayOutstandingDto {
+  @IsOptional() @IsUUID() tripId?: string;
+}
 
 class TopUpDto {
   @IsInt() @Min(100) @Max(500_000) amount: number; // pesewas: GH₵1 to GH₵5,000 (passengers from GH₵5)
@@ -31,11 +36,15 @@ export class PaymentsController {
     private readonly paystack: PaystackService,
     private readonly realtime: RealtimeService,
     private readonly push: PushService,
+    private readonly payouts: PayoutsService,
   ) {}
 
   @Get('wallet')
   async wallet(@CurrentUser() user: AuthUser) {
-    if (user.role !== 'DRIVER') return this.ledger.statement(user.sub, 'PASSENGER_WALLET');
+    if (user.role !== 'DRIVER') {
+      const w = await this.ledger.statement(user.sub, 'PASSENGER_WALLET');
+      return { ...w, owes: w.balance < 0 ? -w.balance : 0 };
+    }
     return { ...(await this.ledger.statement(user.sub, 'DRIVER_WALLET')), maxDebt: driverMaxDebt() };
   }
 
@@ -54,20 +63,33 @@ export class PaymentsController {
       if (owed <= 0) throw new BadRequestException('You do not owe any Apex fees');
       if (dto.amount > owed) throw new BadRequestException(`You owe GH₵${(owed / 100).toFixed(2)}; pay that amount or less`);
     }
-    if (!this.paystack.configured && !isDevEnv()) throw new ServiceUnavailableException('Payments are not set up yet');
+    return this.checkout(user.sub, dto.amount, PURPOSE[role]);
+  }
 
+  /**
+   * Pays what a passenger owes for MoMo trips (the fare is charged to their balance at drop-off).
+   * Until it is paid they cannot book again.
+   */
+  @Post('payments/outstanding')
+  @Roles('PASSENGER')
+  async payOutstanding(@CurrentUser() user: AuthUser, @Body() dto: PayOutstandingDto) {
+    const owes = await this.ledger.passengerOwes(user.sub);
+    if (owes <= 0) throw new BadRequestException('You have nothing to pay');
+    return this.checkout(user.sub, owes, 'TRIP_FARE', dto.tripId);
+  }
+
+  private async checkout(userId: string, amount: number, purpose: string, tripId?: string) {
+    if (!this.paystack.configured && !isDevEnv()) throw new ServiceUnavailableException('Payments are not set up yet');
     const reference = `APX-${randomBytes(8).toString('hex')}`;
-    await this.db.insert(payments).values({ userId: user.sub, provider: 'paystack', reference, amount: dto.amount, purpose: PURPOSE[role] });
+    await this.db.insert(payments).values({ userId, provider: 'paystack', reference, amount, purpose, tripId: tripId ?? null });
     if (!this.paystack.configured) {
       // Development without Paystack: the app offers POST /payments/dev/confirm/:reference instead.
-      return { reference, amount: dto.amount, checkoutUrl: null };
+      return { reference, amount, checkoutUrl: null };
     }
-    const [u] = await this.db.select({ email: users.email, phone: users.phone }).from(users).where(eq(users.id, user.sub));
+    const [u] = await this.db.select({ email: users.email, phone: users.phone }).from(users).where(eq(users.id, userId));
     try {
-      const init = await this.paystack.initialize({
-        email: this.paystack.emailFor(u), amount: dto.amount, reference, metadata: { purpose: PURPOSE[role] },
-      });
-      return { reference, amount: dto.amount, checkoutUrl: init.authorization_url };
+      const init = await this.paystack.initialize({ email: this.paystack.emailFor(u), amount, reference, metadata: { purpose } });
+      return { reference, amount, checkoutUrl: init.authorization_url };
     } catch (err) {
       await this.db.update(payments).set({ status: 'FAILED' }).where(eq(payments.reference, reference));
       throw err;
@@ -107,7 +129,14 @@ export class PaymentsController {
 
     // Once the signature is valid, always answer 200: Paystack retries anything else for days.
     // Problems are logged and recorded on the payment for follow-up instead.
-    const event = req.body as { event: string; data?: { reference?: string; amount?: number } };
+    const event = req.body as { event: string; data?: { reference?: string; amount?: number; reason?: string } };
+    if (['transfer.success', 'transfer.failed', 'transfer.reversed'].includes(event?.event) && event.data?.reference) {
+      try {
+        await this.payouts.onTransferEvent(event.event, event.data.reference, event.data.reason);
+      } catch (err) {
+        this.log.error(`Paystack ${event.event} for ${event.data.reference} not applied: ${(err as Error).message}`);
+      }
+    }
     if (event?.event === 'charge.success' && event.data?.reference) {
       try {
         await this.confirm(event.data.reference, Number(event.data.amount));
@@ -140,8 +169,9 @@ export class PaymentsController {
       }
       await tx.update(payments).set({ status: 'SUCCESS' }).where(eq(payments.id, p.id));
       const wallet = p.purpose === 'DRIVER_FEES' ? 'DRIVER_WALLET' as const : 'PASSENGER_WALLET' as const;
-      await this.ledger.creditTopUp(tx, p.userId, reference, p.amount, wallet);
-      return { userId: p.userId, amount: p.amount, wallet };
+      const description = p.purpose === 'TRIP_FARE' ? 'MoMo payment for your trip' : undefined;
+      await this.ledger.creditTopUp(tx, p.userId, reference, p.amount, wallet, description);
+      return { userId: p.userId, amount: p.amount, wallet, purpose: p.purpose };
     });
     if (!credited) return;
     const balance = await this.ledger.walletBalance(credited.userId, credited.wallet);
@@ -150,6 +180,10 @@ export class PaymentsController {
     if (credited.wallet === 'DRIVER_WALLET') {
       this.push.notify(credited.userId, 'DRIVER', {
         title: 'Payment received', body: `${ghs} paid towards your Apex fees. Thank you!`, channel: 'account', data: { type: 'wallet' },
+      });
+    } else if (credited.purpose === 'TRIP_FARE') {
+      this.push.notify(credited.userId, 'PASSENGER', {
+        title: 'Payment received', body: `${ghs} paid by MoMo. Thanks for riding with Apex!`, channel: 'account', data: { type: 'wallet' },
       });
     } else {
       this.push.notify(credited.userId, 'PASSENGER', {

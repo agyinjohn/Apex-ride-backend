@@ -22,6 +22,13 @@
       "when": 1796571189300,
       "tag": "0002_device_tokens",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796572547104,
+      "tag": "0003_momo_trips_and_payouts",
+      "breakpoints": true
     }
   ]
 }

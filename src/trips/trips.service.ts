@@ -1,5 +1,5 @@
 import {
-  BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException,
+  BadRequestException, HttpException, ForbiddenException, Inject, Injectable, NotFoundException,
 } from '@nestjs/common';
 import { randomBytes, randomInt } from 'crypto';
 import { and, asc, desc, eq, gte, inArray, lt, lte, sql } from 'drizzle-orm';
@@ -76,6 +76,13 @@ export class TripsService {
       if (!q) throw new BadRequestException('This price has expired. Please refresh.');
       if (scheduledFor && q.serviceType !== 'RIDE') throw new BadRequestException('Only rides can be scheduled');
 
+      const owes = await this.ledger.passengerOwes(passengerId, tx);
+      if (owes > 0) {
+        throw new HttpException({
+          statusCode: 402, code: 'PAYMENT_DUE', amountDue: owes,
+          message: `Pay the GH₵${(owes / 100).toFixed(2)} you owe for your last MoMo trip to book again`,
+        }, 402);
+      }
       if (input.paymentMethod === 'WALLET') {
         const bal = await this.ledger.balance(tx, await this.ledger.account(tx, passengerId, 'PASSENGER_WALLET'));
         if (bal < q.total) throw new BadRequestException('Not enough wallet balance for this trip');

@@ -21,6 +21,8 @@ export const ledgerAccountTypeEnum = pgEnum('ledger_account_type', [
   'PASSENGER_WALLET', 'DRIVER_WALLET', 'PLATFORM_REVENUE', 'PAYMENT_PROVIDER',
 ]);
 export const paymentStatusEnum = pgEnum('payment_status', ['PENDING', 'SUCCESS', 'FAILED']);
+export const payoutStatusEnum = pgEnum('payout_status', ['PENDING', 'PAID', 'FAILED']);
+export const momoNetworkEnum = pgEnum('momo_network', ['MTN', 'TELECEL', 'AIRTELTIGO']);
 
 const ts = (name: string) => timestamp(name, { withTimezone: true });
 const createdAt = () => ts('created_at').notNull().defaultNow();
@@ -53,6 +55,11 @@ export const drivers = pgTable('drivers', {
   licenseNo: text('license_no'),
   verified: boolean('verified').notNull().default(false),
   status: driverStatusEnum('status').notNull().default('OFFLINE'),
+  // Where cash-outs go: a Mobile Money wallet in the driver's name.
+  payoutNetwork: momoNetworkEnum('payout_network'),
+  payoutNumber: text('payout_number'),
+  payoutName: text('payout_name'),
+  paystackRecipient: text('paystack_recipient'), // transfer recipient code, reset when the details change
   createdAt: createdAt(),
 });
 
@@ -239,9 +246,29 @@ export const payments = pgTable('payments', {
   reference: text('reference').notNull().unique(),
   amount: integer('amount').notNull(),
   purpose: text('purpose').notNull(),
+  tripId: uuid('trip_id').references(() => trips.id), // for TRIP_FARE: the MoMo trip being paid
   status: paymentStatusEnum('status').notNull().default('PENDING'),
   createdAt: createdAt(),
 });
+
+/** Driver cash-outs to Mobile Money (Paystack transfers). The ledger is debited when requested. */
+export const payouts = pgTable('payouts', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  driverId: uuid('driver_id').notNull().references(() => drivers.userId),
+  amount: integer('amount').notNull(),
+  reference: text('reference').notNull().unique(),
+  network: momoNetworkEnum('network').notNull(),
+  number: text('number').notNull(),
+  status: payoutStatusEnum('status').notNull().default('PENDING'),
+  transferCode: text('transfer_code'),
+  failureReason: text('failure_reason'),
+  createdAt: createdAt(),
+  updatedAt: ts('updated_at').notNull().defaultNow(),
+}, (t) => [
+  index('payouts_driver_idx').on(t.driverId),
+  // At most one cash-out in flight per driver.
+  uniqueIndex('payouts_one_pending_uq').on(t.driverId).where(sql`status = 'PENDING'`),
+]);
 
 export const safetyIncidents = pgTable('safety_incidents', {
   id: uuid('id').primaryKey().defaultRandom(),

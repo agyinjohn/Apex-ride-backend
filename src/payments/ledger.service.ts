@@ -76,7 +76,9 @@ export class LedgerService {
    * Splits a completed trip's fare between driver and platform.
    *  CASH:   driver keeps the cash; driver wallet is debited the commission.
    *  WALLET: passenger wallet pays the full fare; driver gets fare minus commission.
-   *  MOMO:   provider collected the fare; driver gets fare minus commission.
+   *  MOMO:   the passenger's balance is charged the fare (credit there is used first), and they
+   *          pay what is left by MoMo right after; driver gets fare minus commission at once.
+   *          A negative passenger balance is money owed, and blocks new bookings until paid.
    * Takes a row lock on the passenger wallet so two settlements cannot overspend it.
    */
   async settleTrip(tx: Tx, trip: Trip, fare: number): Promise<{ commission: number; method: Trip['paymentMethod'] }> {
@@ -100,9 +102,9 @@ export class LedgerService {
     }
 
     if (method === 'MOMO') {
-      const providerAcc = await this.account(tx, null, 'PAYMENT_PROVIDER');
+      const walletAcc = await this.account(tx, trip.passengerId, 'PASSENGER_WALLET');
       await this.post(tx, `trip:${trip.id}:settle`, `Trip ${trip.code} (MoMo)`, [
-        { accountId: providerAcc, amount: -fare },
+        { accountId: walletAcc, amount: -fare },
         { accountId: driverAcc, amount: fare - commission },
         { accountId: platformAcc, amount: commission },
       ], trip.id);
@@ -117,12 +119,49 @@ export class LedgerService {
   }
 
   /** Money paid in through the provider: a passenger top-up, or a driver paying commission owed. */
-  async creditTopUp(tx: Tx, userId: string, reference: string, amount: number, wallet: 'PASSENGER_WALLET' | 'DRIVER_WALLET' = 'PASSENGER_WALLET') {
+  async creditTopUp(
+    tx: Tx, userId: string, reference: string, amount: number,
+    wallet: 'PASSENGER_WALLET' | 'DRIVER_WALLET' = 'PASSENGER_WALLET',
+    description = wallet === 'DRIVER_WALLET' ? 'Apex fee payment' : 'Wallet top-up',
+  ) {
     if (amount <= 0) throw new BadRequestException('Invalid amount');
     const walletAcc = await this.account(tx, userId, wallet);
     const providerAcc = await this.account(tx, null, 'PAYMENT_PROVIDER');
-    const description = wallet === 'DRIVER_WALLET' ? 'Apex fee payment' : 'Wallet top-up';
     return this.post(tx, `topup:${reference}`, description, [
+      { accountId: providerAcc, amount: -amount },
+      { accountId: walletAcc, amount },
+    ]);
+  }
+
+  /** What a passenger owes for MoMo trips not yet paid (0 if their balance is not negative). */
+  async passengerOwes(userId: string, tx: Tx | Database = this.db) {
+    const balance = await this.balance(tx, await this.account(tx, userId, 'PASSENGER_WALLET'));
+    return balance < 0 ? -balance : 0;
+  }
+
+  /**
+   * Takes a cash-out from the driver's balance (money leaves through the provider). Locks the
+   * wallet so two requests cannot both spend it. Throws if the balance does not cover it.
+   */
+  async debitPayout(tx: Tx, driverId: string, reference: string, amount: number) {
+    const walletAcc = await this.account(tx, driverId, 'DRIVER_WALLET');
+    await tx.execute(sql`select id from ledger_accounts where id = ${walletAcc} for update`);
+    const balance = await this.balance(tx, walletAcc);
+    if (amount <= 0 || amount > balance) {
+      throw new BadRequestException(`You can cash out up to GH₵${(Math.max(balance, 0) / 100).toFixed(2)}`);
+    }
+    const providerAcc = await this.account(tx, null, 'PAYMENT_PROVIDER');
+    await this.post(tx, `payout:${reference}`, 'Cash out to MoMo', [
+      { accountId: walletAcc, amount: -amount },
+      { accountId: providerAcc, amount },
+    ]);
+  }
+
+  /** A cash-out that failed or was reversed: the money goes back to the driver's balance. */
+  async reversePayout(tx: Tx, driverId: string, reference: string, amount: number) {
+    const walletAcc = await this.account(tx, driverId, 'DRIVER_WALLET');
+    const providerAcc = await this.account(tx, null, 'PAYMENT_PROVIDER');
+    return this.post(tx, `payout:${reference}:reversed`, 'Cash out failed, returned', [
       { accountId: providerAcc, amount: -amount },
       { accountId: walletAcc, amount },
     ]);
