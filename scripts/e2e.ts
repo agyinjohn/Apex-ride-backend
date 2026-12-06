@@ -126,10 +126,33 @@ async function main() {
   const again = await call('POST', `/trips/${offer.tripId}/accept`, dToken);
   check(again.status === 409, 'offer cannot be accepted twice');
 
+  // --- In-trip chat ---
+  {
+    const gotP = waitFor(pSock, 'trip:message');
+    const sent = await call('POST', `/trips/${trip.data.id}/messages`, dToken, { body: '  I am at the   gate ' });
+    const got = await gotP;
+    check(sent.status === 201 && got.body === 'I am at the gate' && got.from === 'DRIVER' && got.mine === false,
+      'driver message reaches the passenger live');
+    const gotD = waitFor(dSock, 'trip:messages_read');
+    const reply = await call('POST', `/trips/${trip.data.id}/messages`, pToken, { body: 'Coming down now' });
+    const read = await call('POST', `/trips/${trip.data.id}/messages/read`, pToken);
+    const receipt = await gotD;
+    const list = await call('GET', `/trips/${trip.data.id}/messages`, pToken);
+    check(reply.status === 201 && read.data.read === 1 && receipt.ids.includes(sent.data.id)
+      && list.data.length === 2 && list.data[1].mine === true && !!list.data[0].readAt,
+      'chat history, and the driver sees when the passenger has read it');
+    const empty = await call('POST', `/trips/${trip.data.id}/messages`, pToken, { body: '' });
+    const tooLong = await call('POST', `/trips/${trip.data.id}/messages`, pToken, { body: 'x'.repeat(501) });
+    const audit = await call('GET', `/admin/trips/${trip.data.id}`, adminToken);
+    check(empty.status === 400 && tooLong.status === 400 && audit.data.messages.length === 2, 'chat input is checked and support can review it');
+  }
+
   // --- Privacy: another passenger cannot read the trip ---
   const stranger = await login(`+23355${Math.floor(1e6 + Math.random() * 8e6)}`, 'passenger');
   const peek = await call('GET', `/trips/${trip.data.id}`, stranger);
   check(peek.status === 404, 'other users cannot see the trip');
+  const peekChat = await call('POST', `/trips/${trip.data.id}/messages`, stranger, { body: 'hello' });
+  check(peekChat.status === 404, 'other users cannot post in the trip chat');
 
   // --- Live location relay, arrival, PIN, completion ---
   const locP = waitFor(pSock, 'trip:driver_location');
@@ -161,6 +184,8 @@ async function main() {
 
   const done = await call('POST', `/trips/${trip.data.id}/complete`, dToken);
   check(done.data.status === 'COMPLETED' && done.data.commission === Math.round(done.data.fare * 0.2), 'trip completes with 20% commission');
+  const afterChat = await call('POST', `/trips/${trip.data.id}/messages`, pToken, { body: 'thanks' });
+  check(afterChat.status === 400, 'chat closes when the trip ends');
   const audit = await call('GET', `/admin/trips/${trip.data.id}`, adminToken);
   const endEvent = audit.data.events.find((e: any) => e.type === 'status:COMPLETED');
   check(endEvent?.data?.endedAwayFromDropoff === true && endEvent.data.toDropoffM > 1000, 'trip ended far from drop-off is flagged');
@@ -426,6 +451,7 @@ async function main() {
   const q3 = await call('POST', '/quotes', pToken, { pickup: OSU, dropoff: ACCRA_MALL });
   const offer3P = waitFor(dSock, 'trip:offer');
   const trip3 = await call('POST', '/trips', pToken, { quoteId: q3.data.options[0].quoteId, paymentMethod: 'CASH' });
+  if (trip3.status !== 201) console.log('trip3', trip3.status, trip3.data);
   await offer3P;
   const expiredP = waitFor(dSock, 'trip:offer_expired');
   const cancelled = await call('POST', `/trips/${trip3.data.id}/cancel`, pToken, { reason: 'Changed plans' });

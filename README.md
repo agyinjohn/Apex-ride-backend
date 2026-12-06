@@ -49,6 +49,8 @@ It is a **modular monolith**: one deployable service with strict module boundari
 4. **Accept**: an atomic Redis script claims the offer, and a conditional SQL update assigns the driver. Two drivers can never win the same trip.
 5. **Trip**: arrival is checked against the driver's GPS (within 300 m). The trip starts only with the passenger's 4-digit PIN. Completion settles payment in the ledger.
 
+**Chat.** Once a driver accepts, the passenger and driver can message each other until the trip ends (`POST /trips/:id/messages`, up to 500 characters, 20 a minute). Each message goes to the other side as a `trip:message` socket event and as a notification. `POST /trips/:id/messages/read` marks the other side's messages read and sends them `trip:messages_read`. Messages stay with the trip, and the admin trip detail shows them for support.
+
 **Cancellations.** Cancelling is free until a driver accepts and for 2 minutes after. After that, and once the driver is at the pickup, it costs `CANCEL_FEE` (default GH₵5). It is free again if the driver has taken more than 15 minutes without arriving. A driver who has waited `NO_SHOW_WAIT_S` (default 5 minutes) at the pickup can report a no-show (`POST /trips/:id/no-show`), which charges the same fee. The fee comes off the passenger's balance, so they pay it by MoMo before their next booking (the same 402 `PAYMENT_DUE` flow as unpaid MoMo fares). The driver gets it less the 20% commission. The passenger trip view has `cancelFeeNow`, the driver's has `noShowAt`, and both have `cancellationFee` once cancelled.
 
 **Deliveries** need `delivery: { recipientName, recipientPhone, note? }` in `POST /trips`. Each delivery gets a second 4-digit drop-off code. When the courier collects the parcel, the recipient gets an SMS with that code (and a tracking link if `SHARE_BASE_URL` is set). The courier finishes the delivery with `POST /trips/:id/complete { pin }`. The sender sees the code in the app; the courier never does, and loses the recipient's number once the trip ends.
@@ -237,6 +239,7 @@ In development without these settings, `checkoutUrl` is `null` and the apps offe
 | POST | `/trips` | passenger |
 | GET | `/trips/active`, `/trips?serviceType&from&to&before`, `/trips/:id` | passenger, driver |
 | POST | `/trips/:id/cancel`, `/rate`, `/sos`, `/call` | passenger, driver |
+| GET/POST | `/trips/:id/messages`, `POST /trips/:id/messages/read` | passenger, driver (in-trip chat) |
 | POST | `/trips/:id/route`, `/share` | passenger |
 | GET | `/trips/scheduled` | passenger (upcoming scheduled rides) |
 | POST | `/trips/:id/reschedule` | passenger (new time, same price) |

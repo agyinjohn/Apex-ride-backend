@@ -16,6 +16,7 @@ import {
 } from '../db/schema';
 import { LocationService } from '../realtime/location.service';
 import { ACTIVE_STATUSES } from '../trips/trip-state';
+import { ChatService } from '../trips/chat.service';
 import { TripsService } from '../trips/trips.service';
 
 class PricingDto {
@@ -72,6 +73,7 @@ export class AdminController {
     @Inject(DB) private readonly db: Database,
     private readonly locations: LocationService,
     private readonly tripsService: TripsService,
+    private readonly chat: ChatService,
     private readonly realtime: RealtimeService,
     @Inject(REDIS) private readonly redis: Redis,
   ) {}
@@ -125,6 +127,7 @@ export class AdminController {
     return {
       trip: await this.tripsService.get({ sub: 'admin', role: 'ADMIN' }, id),
       events: await this.tripsService.events(id),
+      messages: await this.chat.list({ sub: 'admin', role: 'ADMIN' }, id),
     };
   }
 

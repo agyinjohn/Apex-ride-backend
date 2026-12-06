@@ -199,6 +199,17 @@ export const tripStops = pgTable('trip_stops', {
 
 // Append-only audit trail of everything that happened to a trip.
 // Used for support, disputes and forensic investigation.
+/** In-trip chat between the passenger and the assigned driver. Kept for safety reviews. */
+export const tripMessages = pgTable('trip_messages', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  tripId: uuid('trip_id').notNull().references(() => trips.id, { onDelete: 'cascade' }),
+  senderId: uuid('sender_id').notNull().references(() => users.id),
+  senderRole: roleEnum('sender_role').notNull(),
+  body: text('body').notNull(),
+  readAt: ts('read_at'), // when the other side opened the chat
+  createdAt: createdAt(),
+}, (t) => [index('trip_messages_trip_idx').on(t.tripId, t.createdAt)]);
+
 export const tripEvents = pgTable('trip_events', {
   id: uuid('id').primaryKey().defaultRandom(),
   tripId: uuid('trip_id').notNull().references(() => trips.id, { onDelete: 'cascade' }),

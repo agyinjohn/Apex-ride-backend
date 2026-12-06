@@ -5,12 +5,13 @@ import { PaymentsModule } from '../payments/payments.module';
 import { PricingModule } from '../pricing/pricing.module';
 import { RealtimeModule } from '../realtime/realtime.module';
 import { ShareController, TripsController } from './trips.controller';
+import { ChatService } from './chat.service';
 import { TripsService } from './trips.service';
 
 @Module({
   imports: [DispatchModule, PricingModule, PaymentsModule, MapsModule, RealtimeModule],
   controllers: [TripsController, ShareController],
-  providers: [TripsService],
-  exports: [TripsService],
+  providers: [TripsService, ChatService],
+  exports: [TripsService, ChatService],
 })
 export class TripsModule {}

@@ -8,6 +8,7 @@ import { normalizeGhanaPhone } from '../auth/auth.service';
 import { AuthUser, CurrentUser, Public, Roles } from '../common/auth';
 import { PlaceDto } from '../pricing/quotes.controller';
 import { DispatchService } from '../dispatch/dispatch.service';
+import { ChatService } from './chat.service';
 import { TripsService } from './trips.service';
 
 class DeliveryDto {
@@ -23,6 +24,9 @@ class RequestTripDto {
 }
 class RescheduleDto {
   @IsISO8601() scheduledFor: string;
+}
+class MessageDto {
+  @IsString() @Length(1, 500) body: string;
 }
 class CompleteDto {
   @IsOptional() @Matches(/^(\d{4}|DEMO)$/) pin?: string;
@@ -57,7 +61,11 @@ const Id = () => Param('id', new ParseUUIDPipe());
 
 @Controller('trips')
 export class TripsController {
-  constructor(private readonly trips: TripsService, private readonly dispatch: DispatchService) {}
+  constructor(
+    private readonly trips: TripsService,
+    private readonly dispatch: DispatchService,
+    private readonly chat: ChatService,
+  ) {}
 
   @Post()
   @Roles('PASSENGER')
@@ -132,6 +140,21 @@ export class TripsController {
   @Roles('DRIVER')
   reachStop(@CurrentUser() u: AuthUser, @Id() id: string, @Param('seq', new ParseIntPipe()) seq: number) {
     return this.trips.reachStop(u.sub, id, seq);
+  }
+
+  @Get(':id/messages')
+  messages(@CurrentUser() u: AuthUser, @Id() id: string) {
+    return this.chat.list(u, id);
+  }
+
+  @Post(':id/messages')
+  sendMessage(@CurrentUser() u: AuthUser, @Id() id: string, @Body() dto: MessageDto) {
+    return this.chat.send(u, id, dto.body);
+  }
+
+  @Post(':id/messages/read')
+  readMessages(@CurrentUser() u: AuthUser, @Id() id: string) {
+    return this.chat.markRead(u, id);
   }
 
   @Post(':id/no-show')
