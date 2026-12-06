@@ -22,11 +22,14 @@ flowchart LR
     TRIPS[Trips state machine]
     PAY[Ledger and payments]
     RT[Realtime gateway]
+    NOTIF[SMS and push]
   end
   API --> PG[(PostgreSQL\ntrips, users, ledger)]
   API --> R[(Redis\nlive locations, OTPs,\nlocks, pub/sub)]
   PAY -. webhook .- PS[Paystack MoMo]
   PRICE -. optional .- G[Google Directions]
+  NOTIF -. OTP .- SMS[Hubtel / Arkesel / mNotify]
+  NOTIF -. offers, trip updates .- FCM[Firebase Cloud Messaging]
 ```
 
 It is a **modular monolith**: one deployable service with strict module boundaries. Each module can later move into its own service without rewriting, once traffic justifies it.
@@ -91,9 +94,9 @@ Amounts are integer **pesewas**. The ledger is **double-entry**: every transacti
 | Wallet | passenger wallet -fare, driver wallet +80%, platform +20% |
 | MoMo | payment provider -fare, driver wallet +80%, platform +20% |
 
-Wallet top-ups are credited only by the **signed Paystack webhook** (HMAC-SHA512 over the raw body), and processing is idempotent. A payment whose amount does not match is marked `FAILED` and never credited.
+Wallet top-ups and driver fee payments are credited only when Paystack confirms them: the **signed webhook** (HMAC-SHA512 over the raw body) or the API's own verify call to Paystack. Processing is idempotent. A payment whose amount does not match is marked `FAILED` and never credited.
 
-Cash trips leave drivers owing commission. Once a driver owes more than `DRIVER_MAX_DEBT` (default GH₵200), they stop getting offers and cannot go online until it is paid. `GET /drivers/me` returns `canGoOnline` and a list of `blockers` (`ADD_VEHICLE`, `AWAITING_VERIFICATION`, `COMMISSION_OWED`) so the driver app can say what to do next.
+Cash trips leave drivers owing commission. Once a driver owes more than `DRIVER_MAX_DEBT` (default GH₵200), they stop getting offers and cannot go online until they pay it from the driver app (MoMo or card through Paystack). `GET /drivers/me` returns `canGoOnline` and a list of `blockers` (`ADD_VEHICLE`, `AWAITING_VERIFICATION`, `COMMISSION_OWED`) so the driver app can say what to do next.
 
 ## Security
 
@@ -149,11 +152,59 @@ Seven simulated drivers go online around Accra. They accept trips, drive to the 
 npm run e2e
 ```
 
-It runs 55 end-to-end checks against the running API, covering auth hardening, quotes, dispatch, double-accept and double-request protection, privacy, PIN, route edits, ledger balance, wallet, webhooks, cancellation, promotions, suspension, admin validation and stuck-trip handling. Set `PAYSTACK_SECRET_KEY` to any value to include the signed-webhook check.
+It runs 62 end-to-end checks against the running API, covering auth hardening, quotes, dispatch, double-accept and double-request protection, pending offers, privacy, PIN, route edits, ledger balance, wallet, driver fee payments, push token registration, webhooks, cancellation, promotions, suspension, admin validation and stuck-trip handling. Set `PAYSTACK_SECRET_KEY` to any value to include the signed-webhook check.
+
+```bash
+npm test
+```
+
+Unit tests for the SMS providers, Firebase push (token signing, message format, removing dead tokens) and trip notification wording. The network is stubbed, so they need no keys and no running API.
 
 The OTP limit (3 codes per number per 10 minutes) also applies to the test's seeded driver and admin. To run the suite several times in a row, clear the counters first: `redis-cli --scan --pattern 'otp:*' | xargs redis-cli del`.
 
 `GET /health` checks PostgreSQL and Redis and returns 503 if either is down, so it works as a load balancer readiness probe.
+
+## Going live: SMS, push and payments
+
+### SMS
+
+Sign-in codes go out through one Ghanaian provider, chosen with `SMS_PROVIDER`:
+
+| Provider | Settings |
+|---|---|
+| `hubtel` | `HUBTEL_CLIENT_ID`, `HUBTEL_CLIENT_SECRET` |
+| `arkesel` | `ARKESEL_API_KEY` |
+| `mnotify` | `MNOTIFY_API_KEY` |
+
+All need `SMS_SENDER_ID`, the sender name the provider approved for you (at most 11 characters). Outside development the API refuses to start without a complete SMS setup. If the provider fails, the app shows "We could not send the SMS" and the error is logged without the phone number or code. Send yourself one code after setting up a provider: the request formats follow each provider's public API and are covered by unit tests, but have not been run against a live account.
+
+### Push notifications
+
+1. Create a Firebase project and add the Android and iOS apps of both the passenger and the driver app (see each app's README).
+2. In Firebase console, Project settings, Service accounts, generate a private key.
+3. Give the API that JSON as `FCM_SERVICE_ACCOUNT` (inline) or `FCM_SERVICE_ACCOUNT_FILE` (path). Keep it secret.
+
+The apps register their token with `POST /me/devices` after sign-in and remove it on sign-out. Tokens Firebase reports as uninstalled are deleted.
+
+| Who | When |
+|---|---|
+| Driver | New trip request (expires with the offer), passenger or support cancelled, trip reassigned after losing contact, fee payment received |
+| Passenger | Driver assigned, driver arrived, parcel on its way, trip complete, finding another driver, scheduled ride starting, no drivers, support cancelled, wallet topped up |
+
+Each status change notifies once, even with several API instances. A driver who opens the app from an offer notification gets it from `GET /drivers/me/offer`.
+
+### Payments (Paystack)
+
+Set `PAYSTACK_SECRET_KEY` and `PAYSTACK_PLACEHOLDER_EMAIL_DOMAIN`, and point the Paystack webhook to `https://<your API>/payments/webhook/paystack`.
+
+- Passengers top up their wallet (GH₵5 to GH₵5,000).
+- Drivers pay the Apex fees they owe from cash trips, up to the amount owed. Paying brings them back under `DRIVER_MAX_DEBT` so they get offers again.
+
+`POST /wallet/topup` returns a Paystack `checkoutUrl` (MoMo or card). The app opens it, then polls `GET /payments/:reference`, which asks Paystack about pending payments, so the wallet updates even if the webhook is late. Money is credited once, only for the exact amount requested, whichever arrives first. The app also gets a `wallet:updated` socket event.
+
+Paystack needs an email for every customer and riders sign in by phone, so customers without an email are sent as `<phone digits>@PAYSTACK_PLACEHOLDER_EMAIL_DOMAIN`. Use a domain you control.
+
+In development without these settings, `checkoutUrl` is `null` and the apps offer a simulated payment instead (`POST /payments/dev/confirm/:reference`).
 
 ## API overview
 
@@ -168,9 +219,10 @@ The OTP limit (3 codes per number per 10 minutes) also applies to the test's see
 | POST | `/trips/:id/route`, `/share` | passenger |
 | POST | `/trips/:id/accept`, `/decline`, `/arrive`, `/start`, `/complete` | driver |
 | GET | `/share/:token` | public |
-| GET/POST | `/wallet`, `/wallet/topup` | passenger, driver |
+| GET/POST | `/wallet`, `/wallet/topup`, `/payments/:reference` | passenger, driver |
 | POST | `/payments/webhook/paystack` | Paystack (signed) |
-| GET/PUT/POST | `/drivers/me`, `/vehicle`, `/online`, `/offline`, `/earnings` | driver |
+| POST/DELETE | `/me/devices` | passenger, driver (push tokens) |
+| GET/PUT/POST | `/drivers/me`, `/vehicle`, `/online`, `/offline`, `/earnings`, `/offer` | driver |
 | GET/PUT/PATCH/POST | `/admin/...` overview, live drivers, trips (and cancel), users, pricing, promotions, incidents, revenue, ledger check | admin |
 
 Socket.IO (`auth: { token }`):
@@ -182,15 +234,15 @@ Socket.IO (`auth: { token }`):
 | `trip:offer_expired` | server to driver | `{ tripId }` |
 | `trip:updated` | server to passenger and driver | full trip view |
 | `trip:driver_location` | server to passenger | `{ tripId, lat, lng, heading }` |
+| `wallet:updated` | server to passenger or driver | `{ reference, amount, balance }` |
 | `drivers:live`, `safety:sos` | server to admins | live map, SOS alerts |
 
 ## Roadmap
 
-- Real SMS (Hubtel, Arkesel or mNotify) and Paystack MoMo charge at trip end
+- Paystack MoMo charge at trip end (MoMo trips are currently settled as if collected)
 - Masked calling via a voice provider
 - PostGIS service areas and H3 surge zones
-- Push notifications (FCM) for offers when the driver app is in the background
 - Driver document upload and KYC checks
 - Cancellation fees and no-show handling
-- Driver payouts and paying off commission owed (MoMo)
+- Driver payouts (MoMo transfers)
 - Rate limiting at the edge (Cloudflare or Nginx) and per-user API limits

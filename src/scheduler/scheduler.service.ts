@@ -53,6 +53,9 @@ export class SchedulerService {
       await this.dispatch.exclude(t.id, t.driverId);
       this.realtime.toUser(t.driverId, 'trip:updated',
         { ...(await this.views.view(back, 'DRIVER')), status: 'CANCELLED', cancelReason: 'driver_unreachable' });
+      this.dispatch.notifyDriver(t.driverId, 'Trip reassigned',
+        `We lost contact with your phone, so trip ${back.code} went to another driver and you are offline. Go online when you are ready.`,
+        { type: 'trip', tripId: back.id, status: 'CANCELLED' });
       await this.dispatch.broadcast(back);
       this.dispatch.start(back.id);
     }

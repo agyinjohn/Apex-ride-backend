@@ -6,6 +6,7 @@ import { DB, Database } from '../db/db.module';
 import { AuthUser, CurrentUser, Roles } from '../common/auth';
 import { drivers, trips, vehicles } from '../db/schema';
 import { LedgerService, driverMaxDebt } from '../payments/ledger.service';
+import { DispatchService } from '../dispatch/dispatch.service';
 import { LocationService } from '../realtime/location.service';
 
 class VehicleDto {
@@ -31,7 +32,14 @@ export class DriversController {
     @Inject(DB) private readonly db: Database,
     private readonly locations: LocationService,
     private readonly ledger: LedgerService,
+    private readonly dispatch: DispatchService,
   ) {}
+
+  /** The trip offer waiting for this driver, if any; the app asks when opened from a notification. */
+  @Get('offer')
+  async offer(@CurrentUser() u: AuthUser) {
+    return { offer: await this.dispatch.pendingOffer(u.sub) };
+  }
 
   @Get()
   async profile(@CurrentUser() u: AuthUser) {

@@ -11,6 +11,7 @@
     "db:seed": "tsx src/db/seed.ts",
     "simulate": "tsx scripts/simulate-drivers.ts",
     "e2e": "tsx scripts/e2e.ts",
+    "test": "tsx --test test/*.test.ts",
     "db:generate": "drizzle-kit generate"
   },
   "repository": {

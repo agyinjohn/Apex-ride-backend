@@ -262,3 +262,14 @@ export type Promotion = typeof promotions.$inferSelect;
 export type TripStatus = (typeof tripStatusEnum.enumValues)[number];
 export type RideCategory = (typeof categoryEnum.enumValues)[number];
 export type Role = (typeof roleEnum.enumValues)[number];
+
+/** Firebase Cloud Messaging tokens, one row per app install. `app` says which app it is (passenger or driver). */
+export const deviceTokens = pgTable('device_tokens', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  token: text('token').notNull().unique(),
+  app: roleEnum('app').notNull(),
+  platform: text('platform').notNull(),
+  createdAt: createdAt(),
+  updatedAt: ts('updated_at').notNull().defaultNow(),
+}, (t) => [index('device_tokens_user_idx').on(t.userId)]);

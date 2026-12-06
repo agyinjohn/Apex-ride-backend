@@ -7,6 +7,7 @@ import { createAdapter } from '@socket.io/redis-adapter';
 import Redis from 'ioredis';
 import type { ServerOptions } from 'socket.io';
 import { AppModule } from './app.module';
+import { SmsService } from './notifications/sms.service';
 import { isDevEnv } from './common/env';
 import { AllExceptionsFilter } from './common/pg-exception.filter';
 
@@ -35,6 +36,12 @@ function checkConfig() {
     throw new Error('JWT_SECRET must be a long random value (at least 32 characters) outside development');
   }
   if (!isDevEnv() && process.env.DEMO_MODE === 'true') Logger.warn('DEMO_MODE is ignored outside development', 'Bootstrap');
+  const smsProblems = new SmsService().configProblems();
+  if (smsProblems.length) throw new Error(`SMS is not configured: ${smsProblems.join('; ')}`);
+  if (!isDevEnv() && !process.env.PAYSTACK_SECRET_KEY) Logger.warn('PAYSTACK_SECRET_KEY is not set; wallet payments are disabled', 'Bootstrap');
+  if (!process.env.FCM_SERVICE_ACCOUNT && !process.env.FCM_SERVICE_ACCOUNT_FILE) {
+    Logger.warn('FCM_SERVICE_ACCOUNT is not set; push notifications are disabled', 'Bootstrap');
+  }
   for (const name of ['DATABASE_URL', 'REDIS_URL']) {
     if (!process.env[name]) Logger.warn(`${name} is not set; using the local default`, 'Bootstrap');
   }

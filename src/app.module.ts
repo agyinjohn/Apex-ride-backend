@@ -12,6 +12,7 @@ import { REDIS, RedisModule } from './common/redis.module';
 import { DbModule, PG_POOL } from './db/db.module';
 import { DispatchModule } from './dispatch/dispatch.module';
 import { DriversController } from './drivers/drivers.controller';
+import { NotificationsModule } from './notifications/notifications.module';
 import { PaymentsModule } from './payments/payments.module';
 import { PricingModule } from './pricing/pricing.module';
 import { RealtimeModule } from './realtime/realtime.module';
@@ -57,6 +58,7 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
     DbModule,
     RedisModule,
     RealtimeModule,
+    NotificationsModule,
     PricingModule,
     PaymentsModule,
     DispatchModule,

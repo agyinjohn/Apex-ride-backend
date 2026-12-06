@@ -114,6 +114,9 @@ async function main() {
 
   const offer = await offerP;
   check(offer.tripId === trip.data.id && offer.fare === eco.total, 'nearest driver receives the offer with the fare');
+  const pending = await call('GET', '/drivers/me/offer', dToken);
+  check(pending.data.offer?.tripId === offer.tripId && pending.data.offer.expiresInS > 0,
+    'a driver opening the app from the notification can fetch the pending offer');
   const assignedP = waitFor(pSock, 'trip:updated', (t: any) => t.status === 'DRIVER_ASSIGNED');
   const accept = await call('POST', `/trips/${offer.tripId}/accept`, dToken);
   check(accept.status === 201, 'driver accepts');
@@ -169,10 +172,39 @@ async function main() {
   const hist = await call('GET', '/trips?serviceType=RIDE', pToken);
   check(hist.data.items[0]?.id === trip.data.id && hist.data.items[0].fare === done.data.fare, 'trip appears in activity history');
 
+  // --- Driver pays the Apex fees owed from cash trips ---
+  const owed = -(await call('GET', '/wallet', dToken)).data.balance;
+  const tooMuch = await call('POST', '/wallet/topup', dToken, { amount: Math.max(owed, 0) + 100 });
+  check(tooMuch.status === 400, 'a driver cannot pay more than the fees they owe');
+  if (owed >= 100) {
+    const pay = await call('POST', '/wallet/topup', dToken, { amount: owed });
+    const before = await call('GET', `/payments/${pay.data.reference}`, dToken);
+    const paid = await call('POST', `/payments/dev/confirm/${pay.data.reference}`, dToken);
+    const after = await call('GET', `/payments/${pay.data.reference}`, dToken);
+    const notTheirs = await call('GET', `/payments/${pay.data.reference}`, pToken);
+    check(before.data.status === 'PENDING' && after.data.status === 'SUCCESS' && paid.data.balance === 0 && paid.data.maxDebt > 0,
+      'driver fee payment clears what the driver owes');
+    check(paid.data.entries[0]?.description === 'Apex fee payment' && notTheirs.status === 404, 'fee payment is on the driver statement only');
+  }
+
+  // --- Push notification devices ---
+  const fakeToken = `e2e-device-${Date.now()}-abcdefghijklmnopqrstuvwxyz`;
+  const reg = await call('POST', '/me/devices', pToken, { token: fakeToken, platform: 'android' });
+  const regAgain = await call('POST', '/me/devices', pToken, { token: fakeToken, platform: 'android' });
+  const badPlatform = await call('POST', '/me/devices', pToken, { token: fakeToken, platform: 'fridge' });
+  const adminDevice = await call('POST', '/me/devices', adminToken, { token: `${fakeToken}-admin`, platform: 'ios' });
+  const unreg = await call('DELETE', '/me/devices', pToken, { token: fakeToken });
+  check(reg.status === 204 && regAgain.status === 204 && badPlatform.status === 400 && adminDevice.status === 400 && unreg.status === 204,
+    'apps can register and remove push tokens');
+
   // --- Wallet top-up and wallet-paid trip ---
+  const tooSmall = await call('POST', '/wallet/topup', pToken, { amount: 200 });
+  check(tooSmall.status === 400, 'passenger top-ups start at GH₵5');
   const topup = await call('POST', '/wallet/topup', pToken, { amount: 20000 });
+  const walletEvent = waitFor(pSock, 'wallet:updated', (e: any) => e.reference === topup.data.reference, 5000);
   const confirm = await call('POST', `/payments/dev/confirm/${topup.data.reference}`, pToken);
   check(confirm.data.balance === 20000, 'wallet top-up credited');
+  check((await walletEvent.catch(() => null))?.balance === 20000, 'the app is told the wallet changed');
   const confirm2 = await call('POST', `/payments/dev/confirm/${topup.data.reference}`, pToken);
   check(confirm2.data.balance === 20000, 'payment confirmation is idempotent');
   const forged = await call('POST', '/payments/webhook/paystack', undefined, { event: 'charge.success', data: { reference: topup.data.reference, amount: 999999 } });

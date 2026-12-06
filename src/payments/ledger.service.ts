@@ -116,11 +116,13 @@ export class LedgerService {
     return { commission, method: 'CASH' };
   }
 
-  async creditTopUp(tx: Tx, userId: string, reference: string, amount: number) {
+  /** Money paid in through the provider: a passenger top-up, or a driver paying commission owed. */
+  async creditTopUp(tx: Tx, userId: string, reference: string, amount: number, wallet: 'PASSENGER_WALLET' | 'DRIVER_WALLET' = 'PASSENGER_WALLET') {
     if (amount <= 0) throw new BadRequestException('Invalid amount');
-    const walletAcc = await this.account(tx, userId, 'PASSENGER_WALLET');
+    const walletAcc = await this.account(tx, userId, wallet);
     const providerAcc = await this.account(tx, null, 'PAYMENT_PROVIDER');
-    return this.post(tx, `topup:${reference}`, 'Wallet top-up', [
+    const description = wallet === 'DRIVER_WALLET' ? 'Apex fee payment' : 'Wallet top-up';
+    return this.post(tx, `topup:${reference}`, description, [
       { accountId: providerAcc, amount: -amount },
       { accountId: walletAcc, amount },
     ]);

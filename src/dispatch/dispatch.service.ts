@@ -7,6 +7,8 @@ import { DB, Database } from '../db/db.module';
 import { REDIS } from '../common/redis.module';
 import { drivers, Trip, users } from '../db/schema';
 import { MapsService } from '../maps/maps.service';
+import { PushService } from '../notifications/push.service';
+import { tripPushes, TripForPush } from '../notifications/trip-messages';
 import { LedgerService } from '../payments/ledger.service';
 import { CLAIM_OFFER, LocationService } from '../realtime/location.service';
 import { RealtimeService } from '../realtime/realtime.service';
@@ -50,6 +52,7 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     private readonly views: TripViewService,
     private readonly maps: MapsService,
     private readonly ledger: LedgerService,
+    private readonly push: PushService,
   ) {}
 
   async onModuleInit() {
@@ -126,7 +129,7 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
       if (this.stopping) return; // another instance takes over via recovery
 
       const trip = await transition(this.db, tripId, ['SEARCHING'], 'NO_DRIVERS').catch(() => null);
-      if (trip) this.realtime.toUser(trip.passengerId, 'trip:updated', await this.views.view(trip, 'PASSENGER'));
+      if (trip) await this.broadcast(trip);
     } finally {
       this.running.delete(tripId);
       await this.redis.del(runKey).catch(() => undefined);
@@ -156,7 +159,7 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     await this.redis.set(`offer:${trip.id}`, driverId, 'EX', OFFER_TIMEOUT_S + 1);
 
     const { passenger, stops } = await this.views.view(trip, 'DRIVER');
-    this.realtime.toUser(driverId, 'trip:offer', {
+    const payload = {
       tripId: trip.id, expiresInS: OFFER_TIMEOUT_S, category: trip.category, serviceType: trip.serviceType,
       paymentMethod: trip.paymentMethod, fare: trip.quotedFare, currency: 'GHS',
       pickup: { address: trip.pickupAddress, lat: trip.pickupLat, lng: trip.pickupLng },
@@ -164,6 +167,17 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
       stops: stops.map((s) => ({ address: s.address, lat: s.lat, lng: s.lng })),
       tripDistanceM: trip.distanceM, tripDurationS: trip.durationS,
       toPickupM: distanceM, toPickupEtaS: etaS, passengerName: passenger.name, passengerRating: passenger.rating,
+    };
+    // Kept so a driver who opens the app from the notification can still see and accept it.
+    await this.redis.set(`offer:payload:${driverId}`, JSON.stringify({ ...payload, sentAt: Date.now() }), 'EX', OFFER_TIMEOUT_S);
+    this.realtime.toUser(driverId, 'trip:offer', payload);
+    const kind = trip.serviceType === 'DELIVERY' ? 'Delivery' : 'Trip';
+    this.push.notify(driverId, 'DRIVER', {
+      title: `New ${kind.toLowerCase()} request · GH₵${(trip.quotedFare / 100).toFixed(2)}`,
+      body: `Pickup ${Math.max(1, Math.round(etaS / 60))} min away at ${trip.pickupAddress.split(',')[0]}. Tap to respond.`,
+      data: { type: 'offer', tripId: trip.id },
+      channel: 'offers',
+      ttlSeconds: OFFER_TIMEOUT_S,
     });
 
     let resolveFn!: (r: OfferResult) => void;
@@ -181,6 +195,7 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     }
     this.waiters.delete(trip.id);
 
+    await this.redis.del(`offer:payload:${driverId}`);
     if (result !== 'accepted') {
       await this.redis.eval(CLAIM_OFFER, 1, `offer:${trip.id}`, driverId);
       // Release the lock only if it is still ours.
@@ -221,11 +236,41 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     return { ok: true };
   }
 
-  /** Pushes the latest trip view to both sides. */
-  async broadcast(trip: Trip) {
-    this.realtime.toUser(trip.passengerId, 'trip:updated', await this.views.view(trip, 'PASSENGER'));
+  /** The offer a driver is looking at right now, if any (for an app opened from the notification). */
+  async pendingOffer(driverId: string) {
+    const raw = await this.redis.get(`offer:payload:${driverId}`);
+    if (!raw) return null;
+    const { sentAt, ...offer } = JSON.parse(raw) as { sentAt: number; tripId: string; expiresInS: number };
+    if ((await this.redis.get(`offer:${offer.tripId}`)) !== driverId) return null;
+    const left = Math.floor(offer.expiresInS - (Date.now() - sentAt) / 1000);
+    return left >= 2 ? { ...offer, expiresInS: left } : null;
+  }
+
+  /**
+   * Sends the latest trip view to both sides over the socket, and a push notification when
+   * the status changed in a way the person needs to know about with the app closed.
+   * `previousDriverId` is the driver who just lost the trip, when the trip no longer names one.
+   */
+  async broadcast(trip: Trip, previousDriverId?: string) {
+    const passengerView = await this.views.view(trip, 'PASSENGER');
+    this.realtime.toUser(trip.passengerId, 'trip:updated', passengerView);
     if (trip.driverId) this.realtime.toUser(trip.driverId, 'trip:updated', await this.views.view(trip, 'DRIVER'));
     this.realtime.toAdmins('trip:updated', { id: trip.id, status: trip.status });
+
+    if (!this.push.enabled) return;
+    // Only the first broadcast of each status notifies, even with several API instances.
+    const prev = await this.redis.getset(`push:status:${trip.id}`, trip.status).catch(() => trip.status);
+    await this.redis.expire(`push:status:${trip.id}`, 3 * 86400).catch(() => undefined);
+    if (prev === trip.status) return;
+    const pushes = tripPushes(prev as Trip['status'] | null, passengerView as TripForPush, trip.driverId ?? previousDriverId ?? null);
+    if (pushes.passenger) this.push.notify(trip.passengerId, 'PASSENGER', pushes.passenger);
+    const driverId = trip.driverId ?? previousDriverId;
+    if (pushes.driver && driverId) this.push.notify(driverId, 'DRIVER', pushes.driver);
+  }
+
+  /** Tells a driver who lost a trip without their own action (e.g. they went silent). */
+  notifyDriver(driverId: string, title: string, body: string, data: Record<string, string>) {
+    this.push.notify(driverId, 'DRIVER', { title, body, data, channel: 'trips' });
   }
 }
 

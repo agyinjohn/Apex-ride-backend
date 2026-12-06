@@ -15,6 +15,13 @@
       "when": 1796560398376,
       "tag": "0001_integrity_constraints",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796571189300,
+      "tag": "0002_device_tokens",
+      "breakpoints": true
     }
   ]
 }

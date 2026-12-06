@@ -8,6 +8,7 @@ import Redis from 'ioredis';
 import { DB, Database } from '../db/db.module';
 import { REDIS } from '../common/redis.module';
 import { isDevEnv } from '../common/env';
+import { SmsService } from '../notifications/sms.service';
 import { suspendedKey } from '../common/auth';
 import { drivers, users, Role } from '../db/schema';
 
@@ -38,6 +39,7 @@ export class AuthService implements OnApplicationBootstrap {
     @Inject(DB) private readonly db: Database,
     @Inject(REDIS) private readonly redis: Redis,
     private readonly jwt: JwtService,
+    private readonly sms: SmsService,
   ) {}
 
   /** Rebuilds the Redis list of suspended accounts from the database (e.g. after a Redis flush). */
@@ -68,7 +70,7 @@ export class AuthService implements OnApplicationBootstrap {
       .del(`otp:attempts:${phone}`)
       .exec();
 
-    await this.sendSms(phone, `Your Apex Ride code is ${code}. It expires in 5 minutes. Never share it.`);
+    await this.sms.send(phone, `Your Apex Ride code is ${code}. It expires in 5 minutes. Never share it.`);
     const echo = process.env.OTP_DEV_ECHO === 'true' && isDevEnv();
     return { phone, expiresInSeconds: OTP_TTL_S, ...(echo ? { devCode: code } : {}) };
   }
@@ -108,8 +110,4 @@ export class AuthService implements OnApplicationBootstrap {
     return { token, user };
   }
 
-  /** Swap for Hubtel, Arkesel or mNotify SMS in production. */
-  private async sendSms(phone: string, message: string) {
-    this.log.log(`SMS to ${phone.slice(0, 7)}***: ${isDevEnv() ? message : '[redacted]'}`);
-  }
 }
