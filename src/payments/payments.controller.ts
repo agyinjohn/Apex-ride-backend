@@ -1,6 +1,6 @@
 import {
   BadRequestException, Body, Controller, ForbiddenException, Get, Headers, HttpCode, Inject, NotFoundException,
-  Param, Post, Req, UnauthorizedException,
+  Logger, Param, Post, Req, UnauthorizedException,
 } from '@nestjs/common';
 import { IsInt, Max, Min } from 'class-validator';
 import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
@@ -10,6 +10,7 @@ import { DB, Database } from '../db/db.module';
 import { AuthUser, CurrentUser, Public, Roles } from '../common/auth';
 import { payments } from '../db/schema';
 import { LedgerService } from './ledger.service';
+import { isDevEnv } from '../common/env';
 
 class TopUpDto {
   @IsInt() @Min(500) @Max(500_000) amount: number; // pesewas: GH₵5 to GH₵5,000
@@ -17,6 +18,8 @@ class TopUpDto {
 
 @Controller()
 export class PaymentsController {
+  private readonly log = new Logger(PaymentsController.name);
+
   constructor(@Inject(DB) private readonly db: Database, private readonly ledger: LedgerService) {}
 
   @Get('wallet')
@@ -48,15 +51,23 @@ export class PaymentsController {
     const given = Buffer.from(signature, 'hex');
     if (given.length !== expected.length || !timingSafeEqual(given, expected)) throw new UnauthorizedException();
 
-    const event = req.body as { event: string; data: { reference: string; amount: number; status: string } };
-    if (event.event === 'charge.success') await this.confirm(event.data.reference, event.data.amount);
+    // Once the signature is valid, always answer 200: Paystack retries anything else for days.
+    // Problems are logged and recorded on the payment for follow-up instead.
+    const event = req.body as { event: string; data?: { reference?: string; amount?: number } };
+    if (event?.event === 'charge.success' && event.data?.reference) {
+      try {
+        await this.confirm(event.data.reference, Number(event.data.amount));
+      } catch (err) {
+        this.log.error(`Paystack webhook for ${event.data.reference} not applied: ${(err as Error).message}`);
+      }
+    }
     return { received: true };
   }
 
   /** Development only: simulates a successful payment so the wallet can be demoed without Paystack. */
   @Post('payments/dev/confirm/:reference')
   async devConfirm(@CurrentUser() user: AuthUser, @Param('reference') reference: string) {
-    if (process.env.NODE_ENV === 'production') throw new ForbiddenException();
+    if (!isDevEnv()) throw new ForbiddenException();
     const [p] = await this.db.select().from(payments).where(and(eq(payments.reference, reference), eq(payments.userId, user.sub)));
     if (!p) throw new NotFoundException();
     await this.confirm(reference, p.amount);
@@ -67,8 +78,11 @@ export class PaymentsController {
     await this.db.transaction(async (tx) => {
       const [p] = await tx.select().from(payments).where(eq(payments.reference, reference)).for('update');
       if (!p) throw new NotFoundException('Unknown payment');
-      if (p.status === 'SUCCESS') return; // already processed (webhooks are retried)
-      if (amountPaid !== p.amount) throw new BadRequestException('Amount mismatch');
+      if (p.status !== 'PENDING') return; // already processed or flagged (webhooks are retried)
+      if (amountPaid !== p.amount) {
+        await tx.update(payments).set({ status: 'FAILED' }).where(eq(payments.id, p.id));
+        return; // never credit a different amount than was requested; flagged for review
+      }
       await tx.update(payments).set({ status: 'SUCCESS' }).where(eq(payments.id, p.id));
       await this.ledger.creditTopUp(tx, p.userId, reference, p.amount);
     });

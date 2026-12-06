@@ -1,5 +1,5 @@
 import {
-  BadRequestException, ForbiddenException, HttpException, HttpStatus, Inject, Injectable, Logger,
+  BadRequestException, ForbiddenException, HttpException, HttpStatus, Inject, Injectable, Logger, OnApplicationBootstrap,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { createHash, randomInt, timingSafeEqual } from 'crypto';
@@ -7,6 +7,8 @@ import { eq } from 'drizzle-orm';
 import Redis from 'ioredis';
 import { DB, Database } from '../db/db.module';
 import { REDIS } from '../common/redis.module';
+import { isDevEnv } from '../common/env';
+import { suspendedKey } from '../common/auth';
 import { drivers, users, Role } from '../db/schema';
 
 export type AppKind = 'passenger' | 'driver' | 'admin';
@@ -29,7 +31,7 @@ export function normalizeGhanaPhone(raw: string): string {
 }
 
 @Injectable()
-export class AuthService {
+export class AuthService implements OnApplicationBootstrap {
   private readonly log = new Logger(AuthService.name);
 
   constructor(
@@ -37,6 +39,12 @@ export class AuthService {
     @Inject(REDIS) private readonly redis: Redis,
     private readonly jwt: JwtService,
   ) {}
+
+  /** Rebuilds the Redis list of suspended accounts from the database (e.g. after a Redis flush). */
+  async onApplicationBootstrap() {
+    const rows = await this.db.select({ id: users.id }).from(users).where(eq(users.suspended, true));
+    if (rows.length) await this.redis.mset(...rows.flatMap((r) => [suspendedKey(r.id), '1']));
+  }
 
   private hash(phone: string, code: string) {
     return createHash('sha256').update(`${phone}:${code}:${process.env.JWT_SECRET}`).digest();
@@ -61,7 +69,7 @@ export class AuthService {
       .exec();
 
     await this.sendSms(phone, `Your Apex Ride code is ${code}. It expires in 5 minutes. Never share it.`);
-    const echo = process.env.OTP_DEV_ECHO === 'true' && process.env.NODE_ENV !== 'production';
+    const echo = process.env.OTP_DEV_ECHO === 'true' && isDevEnv();
     return { phone, expiresInSeconds: OTP_TTL_S, ...(echo ? { devCode: code } : {}) };
   }
 
@@ -102,6 +110,6 @@ export class AuthService {
 
   /** Swap for Hubtel, Arkesel or mNotify SMS in production. */
   private async sendSms(phone: string, message: string) {
-    this.log.log(`SMS to ${phone.slice(0, 7)}***: ${process.env.NODE_ENV === 'production' ? '[redacted]' : message}`);
+    this.log.log(`SMS to ${phone.slice(0, 7)}***: ${isDevEnv() ? message : '[redacted]'}`);
   }
 }

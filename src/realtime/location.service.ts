@@ -19,6 +19,17 @@ export type DriverLocation = LatLng & { heading: number; ts: number; category: R
 export type NearbyDriver = { driverId: string; distanceM: number } & LatLng;
 
 const STALE_MS = 30_000;
+
+/**
+ * Deletes an offer only if it still belongs to this driver. Atomic, so a late accept and
+ * the timeout (or a decline) can never both win.
+ */
+export const CLAIM_OFFER = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  return 1
+end
+return 0`;
 const MAX_PLAUSIBLE_SPEED_MPS = 50; // 180 km/h; faster jumps are treated as GPS spoofing or noise
 
 @Injectable()
@@ -49,9 +60,20 @@ export class LocationService {
 
   async goOffline(driverId: string) {
     if (await this.redis.exists(`driver:trip:${driverId}`)) throw new BadRequestException('Finish your trip first');
-    await this.db.update(drivers).set({ status: 'OFFLINE' }).where(eq(drivers.userId, driverId));
+    await this.db.update(drivers).set({ status: 'OFFLINE' })
+      .where(and(eq(drivers.userId, driverId), eq(drivers.status, 'ONLINE')));
     await this.removeFromPool(driverId);
     await this.redis.del(`driver:loc:${driverId}`, `driver:category:${driverId}`);
+    await this.withdrawPendingOffer(driverId);
+  }
+
+  /** If the driver has an offer on screen, decline it so the trip moves to the next driver now. */
+  async withdrawPendingOffer(driverId: string) {
+    const tripId = await this.redis.get(`driver:lock:${driverId}`);
+    if (!tripId) return;
+    if ((await this.redis.eval(CLAIM_OFFER, 1, `offer:${tripId}`, driverId)) === 1) {
+      await this.redis.publish(`dispatch:resolved:${tripId}`, 'declined');
+    }
   }
 
   async removeFromPool(driverId: string) {

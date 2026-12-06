@@ -10,14 +10,14 @@ import { Trip, TripStatus, tripEvents, trips } from '../db/schema';
  *      │             │  ▲            │                  │
  *      │             │  └────────────┴──────────────────┘  (driver cancels: back to searching)
  *      │             └──> NO_DRIVERS
- *      └─────────────┴──> CANCELLED (passenger, any time before IN_PROGRESS)
+ *      └─────────────┴──> CANCELLED (passenger, any time before IN_PROGRESS; admin, any time before COMPLETED)
  */
 export const TRANSITIONS: Record<TripStatus, TripStatus[]> = {
   SCHEDULED: ['SEARCHING', 'CANCELLED'],
   SEARCHING: ['DRIVER_ASSIGNED', 'NO_DRIVERS', 'CANCELLED'],
   DRIVER_ASSIGNED: ['DRIVER_ARRIVED', 'SEARCHING', 'CANCELLED'],
   DRIVER_ARRIVED: ['IN_PROGRESS', 'SEARCHING', 'CANCELLED'],
-  IN_PROGRESS: ['COMPLETED'],
+  IN_PROGRESS: ['COMPLETED', 'CANCELLED'], // cancelling a trip in progress is admin-only
   COMPLETED: [],
   CANCELLED: [],
   NO_DRIVERS: [],
@@ -41,5 +41,10 @@ export async function transition(
     .returning();
   if (!row) throw new ConflictException('Trip is no longer in a state that allows this');
   await db.insert(tripEvents).values({ tripId, type: `status:${to}`, actorId, data: extra });
+  // A trip that never happened gives its promotion use back, so usage limits count real trips.
+  if ((to === 'CANCELLED' || to === 'NO_DRIVERS') && row.discount > 0) {
+    await db.execute(sql`update promotions set used_count = greatest(used_count - 1, 0)
+      where id = (select promotion_id from quotes where id = ${row.quoteId})`);
+  }
   return row;
 }

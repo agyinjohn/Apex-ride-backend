@@ -6,6 +6,7 @@ import { and, asc, desc, eq, gte, inArray, lt, lte, sql } from 'drizzle-orm';
 import { DB, Database } from '../db/db.module';
 import { AuthUser } from '../common/auth';
 import { haversineM } from '../common/geo';
+import { isDevEnv } from '../common/env';
 import {
   drivers, promotions, quotes, ratings, safetyIncidents, StopInput, Trip, tripEvents, tripStops, trips, users,
 } from '../db/schema';
@@ -20,6 +21,9 @@ import { TripViewService } from './trip-view.service';
 
 const ARRIVAL_RADIUS_M = 300;
 const MIN_SCHEDULE_LEAD_MS = 20 * 60_000;
+const MAX_SCHEDULE_AHEAD_MS = 30 * 86400_000;
+const MAX_ROUTE_M = 150_000;
+const EARLY_END_M = 1000; // completed this far from drop-off: flagged in the audit trail
 const SHARE_TTL_MS = 12 * 3600_000;
 
 export type RequestTripInput = { quoteId: string; paymentMethod: Trip['paymentMethod']; scheduledFor?: string };
@@ -50,13 +54,20 @@ export class TripsService {
     if (scheduledFor && (isNaN(+scheduledFor) || +scheduledFor < Date.now() + MIN_SCHEDULE_LEAD_MS)) {
       throw new BadRequestException('Schedule at least 20 minutes ahead');
     }
-    if (!scheduledFor) {
-      const [active] = await this.db.select({ id: trips.id }).from(trips)
-        .where(and(eq(trips.passengerId, passengerId), inArray(trips.status, ACTIVE_STATUSES)));
-      if (active) throw new BadRequestException('You already have a trip in progress');
+    if (scheduledFor && +scheduledFor > Date.now() + MAX_SCHEDULE_AHEAD_MS) {
+      throw new BadRequestException('Rides can be scheduled up to 30 days ahead');
     }
 
     const trip = await this.db.transaction(async (tx) => {
+      // Serialise requests per passenger, so a double tap cannot create two trips.
+      // (A partial unique index also guarantees one active trip per passenger.)
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${'trip-request:' + passengerId}))`);
+      if (!scheduledFor) {
+        const [active] = await tx.select({ id: trips.id }).from(trips)
+          .where(and(eq(trips.passengerId, passengerId), inArray(trips.status, ACTIVE_STATUSES)));
+        if (active) throw new BadRequestException('You already have a trip in progress');
+      }
+
       // Consume the quote exactly once; it must belong to this user and still be valid.
       const [q] = await tx.update(quotes).set({ usedAt: new Date() })
         .where(and(eq(quotes.id, input.quoteId), eq(quotes.userId, passengerId),
@@ -70,7 +81,14 @@ export class TripsService {
         if (bal < q.total) throw new BadRequestException('Not enough wallet balance for this trip');
       }
       if (q.promotionId) {
-        await tx.update(promotions).set({ usedCount: sql`${promotions.usedCount} + 1` }).where(eq(promotions.id, q.promotionId));
+        // Count the use only if the promotion is still live and under its limit.
+        const now = new Date();
+        const [used] = await tx.update(promotions).set({ usedCount: sql`${promotions.usedCount} + 1` })
+          .where(and(eq(promotions.id, q.promotionId), eq(promotions.active, true), lte(promotions.startsAt, now),
+            gte(promotions.endsAt, now),
+            sql`(${promotions.usageLimit} is null or ${promotions.usedCount} < ${promotions.usageLimit})`))
+          .returning({ id: promotions.id });
+        if (!used) throw new BadRequestException('This offer has ended. Please refresh the price.');
       }
 
       const [t] = await tx.insert(trips).values({
@@ -101,6 +119,7 @@ export class TripsService {
       const t = await transition(this.db, tripId, ['DRIVER_ASSIGNED', 'DRIVER_ARRIVED'], 'SEARCHING',
         { driverId: null, assignedAt: null, arrivedAt: null }, user.sub, { reason: reason ?? 'driver_cancelled' });
       await this.releaseDriver(user.sub);
+      await this.dispatch.exclude(tripId, user.sub); // do not offer the same trip back to them
       this.realtime.toUser(user.sub, 'trip:updated', { ...(await this.views.view(trip, 'DRIVER')), status: 'CANCELLED' });
       await this.dispatch.broadcast(t);
       this.dispatch.start(t.id);
@@ -115,16 +134,32 @@ export class TripsService {
     return this.views.view(t, user.role);
   }
 
+  /**
+   * Operations override for stuck trips (e.g. the driver's phone died mid-trip). No money
+   * moves: if the passenger owes anything, support settles it separately.
+   */
+  async adminCancel(adminId: string, tripId: string, reason: string) {
+    const trip = await this.views.load(tripId);
+    const t = await transition(this.db, tripId, ['SCHEDULED', ...ACTIVE_STATUSES], 'CANCELLED',
+      { cancelledAt: new Date(), cancelledBy: 'ADMIN', cancelReason: reason }, adminId, { reason });
+    await this.dispatch.signal(tripId, 'cancelled');
+    if (trip.driverId) await this.releaseDriver(trip.driverId);
+    await this.dispatch.broadcast(t);
+    return this.views.view(t, 'ADMIN');
+  }
+
   /** Change drop-off or stops before or during the trip; the fare is re-priced at the original surge. */
   async editRoute(passengerId: string, tripId: string, input: { dropoff?: StopInput; stops?: StopInput[] }) {
     const trip = await this.authorized({ sub: passengerId, role: 'PASSENGER' }, tripId);
     if (!['DRIVER_ASSIGNED', 'DRIVER_ARRIVED', 'IN_PROGRESS'].includes(trip.status)) {
       throw new BadRequestException('Route can only be edited once a driver is assigned');
     }
+    if (!input.stops && !input.dropoff) throw new BadRequestException('Nothing to change');
     const stops = input.stops ?? (await this.db.select().from(tripStops).where(eq(tripStops.tripId, tripId)).orderBy(asc(tripStops.seq)));
     if (stops.length > 2) throw new BadRequestException('At most 2 extra stops');
     const dropoff = input.dropoff ?? { address: trip.dropoffAddress, lat: trip.dropoffLat, lng: trip.dropoffLng };
     const route = await this.maps.route([{ lat: trip.pickupLat, lng: trip.pickupLng }, ...stops, dropoff]);
+    if (route.distanceM > MAX_ROUTE_M) throw new BadRequestException('Trip is outside the service area');
 
     const updated = await this.db.transaction(async (tx) => {
       const [q] = await tx.select().from(quotes).where(eq(quotes.id, trip.quoteId));
@@ -163,7 +198,7 @@ export class TripsService {
   async start(driverId: string, tripId: string, pin: string) {
     const trip = await this.authorized({ sub: driverId, role: 'DRIVER' }, tripId);
     // DEMO_MODE lets the driver simulator start trips without a PIN. Never enabled in production.
-    const demoBypass = pin === 'DEMO' && process.env.DEMO_MODE === 'true' && process.env.NODE_ENV !== 'production';
+    const demoBypass = pin === 'DEMO' && process.env.DEMO_MODE === 'true' && isDevEnv();
     if (!demoBypass && trip.pickupPin !== pin) throw new BadRequestException('Wrong PIN. Ask the passenger for their 4-digit code.');
     const t = await transition(this.db, tripId, ['DRIVER_ARRIVED'], 'IN_PROGRESS', { startedAt: new Date() }, driverId);
     await this.dispatch.broadcast(t);
@@ -172,13 +207,20 @@ export class TripsService {
 
   async complete(driverId: string, tripId: string) {
     await this.authorized({ sub: driverId, role: 'DRIVER' }, tripId);
+    // Record where the trip ended. Ending far from the drop-off is flagged for review, so
+    // a driver cannot quietly end trips early and still collect the upfront fare.
+    const loc = await this.locations.get(driverId);
     const t = await this.db.transaction(async (tx) => {
       const [current] = await tx.select().from(trips).where(eq(trips.id, tripId)).for('update');
+      if (current.status !== 'IN_PROGRESS') throw new BadRequestException('Start the trip before completing it');
       const fare = current.quotedFare; // upfront price; route edits already re-priced it
       const { commission, method } = await this.ledger.settleTrip(tx, current, fare);
+      const toDropoffM = loc ? Math.round(haversineM(loc, { lat: current.dropoffLat, lng: current.dropoffLng })) : null;
+      const audit: Record<string, unknown> = { endLat: loc?.lat, endLng: loc?.lng, toDropoffM };
+      if (toDropoffM != null && toDropoffM > EARLY_END_M) audit.endedAwayFromDropoff = true;
+      if (method !== current.paymentMethod) audit.paymentFallback = method;
       const done = await transition(tx, tripId, ['IN_PROGRESS'], 'COMPLETED',
-        { completedAt: new Date(), finalFare: fare, commission, paymentMethod: method }, driverId,
-        method !== current.paymentMethod ? { paymentFallback: method } : {});
+        { completedAt: new Date(), finalFare: fare, commission, paymentMethod: method }, driverId, audit);
       await tx.update(drivers).set({ status: 'ONLINE' }).where(eq(drivers.userId, driverId));
       return done;
     });
@@ -188,7 +230,7 @@ export class TripsService {
   }
 
   private async releaseDriver(driverId: string) {
-    await this.db.update(drivers).set({ status: 'ONLINE' }).where(eq(drivers.userId, driverId));
+    await this.db.update(drivers).set({ status: 'ONLINE' }).where(and(eq(drivers.userId, driverId), eq(drivers.status, 'ON_TRIP')));
     await this.locations.clearActiveTrip(driverId);
   }
 

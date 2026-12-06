@@ -1,6 +1,6 @@
-import { Body, Controller, Delete, Get, Inject, Param, ParseUUIDPipe, Patch, Post } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Inject, Param, ParseUUIDPipe, Patch, Post } from '@nestjs/common';
 import { IsEmail, IsLatitude, IsLongitude, IsOptional, IsString, Length } from 'class-validator';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { DB, Database } from '../db/db.module';
 import { AuthUser, CurrentUser } from '../common/auth';
 import { savedPlaces, trips, users } from '../db/schema';
@@ -15,6 +15,8 @@ class PlaceDto {
   @IsLatitude() lat: number;
   @IsLongitude() lng: number;
 }
+
+const MAX_SAVED_PLACES = 20;
 
 @Controller('me')
 export class UsersController {
@@ -32,7 +34,11 @@ export class UsersController {
 
   @Patch()
   async update(@CurrentUser() u: AuthUser, @Body() dto: UpdateMeDto) {
-    await this.db.update(users).set(dto).where(eq(users.id, u.sub));
+    const patch = {
+      ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+      ...(dto.email !== undefined ? { email: dto.email.trim().toLowerCase() } : {}),
+    };
+    if (Object.keys(patch).length) await this.db.update(users).set(patch).where(eq(users.id, u.sub));
     return this.me(u);
   }
 
@@ -52,6 +58,8 @@ export class UsersController {
 
   @Post('places')
   async addPlace(@CurrentUser() u: AuthUser, @Body() dto: PlaceDto) {
+    const [{ n }] = await this.db.select({ n: sql<number>`count(*)::int` }).from(savedPlaces).where(eq(savedPlaces.userId, u.sub));
+    if (n >= MAX_SAVED_PLACES) throw new BadRequestException(`You can save up to ${MAX_SAVED_PLACES} places`);
     const [p] = await this.db.insert(savedPlaces).values({ ...dto, userId: u.sub }).returning();
     return p;
   }

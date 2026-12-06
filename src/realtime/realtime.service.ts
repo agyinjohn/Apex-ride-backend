@@ -17,4 +17,9 @@ export class RealtimeService {
   toAdmins(event: string, payload: unknown) {
     this.server?.to('admins').emit(event, payload);
   }
+
+  /** Closes every socket the user has open, on any instance (via the Redis adapter). */
+  disconnectUser(userId: string) {
+    this.server?.in(`user:${userId}`).disconnectSockets(true);
+  }
 }

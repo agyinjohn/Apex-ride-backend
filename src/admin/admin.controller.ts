@@ -1,5 +1,6 @@
+import Redis from 'ioredis';
 import {
-  Body, Controller, Get, Inject, NotFoundException, Param, ParseUUIDPipe, Patch, Post, Put, Query,
+  BadRequestException, Body, Controller, Get, Inject, NotFoundException, Param, ParseUUIDPipe, Patch, Post, Put, Query,
 } from '@nestjs/common';
 import { Type } from 'class-transformer';
 import {
@@ -7,7 +8,9 @@ import {
 } from 'class-validator';
 import { and, asc, desc, eq, gte, ilike, inArray, or, sql } from 'drizzle-orm';
 import { DB, Database } from '../db/db.module';
-import { Roles } from '../common/auth';
+import { AuthUser, CurrentUser, Roles, suspendedKey } from '../common/auth';
+import { REDIS } from '../common/redis.module';
+import { RealtimeService } from '../realtime/realtime.service';
 import {
   drivers, ledgerAccounts, ledgerEntries, pricingRules, promotions, safetyIncidents, trips, users, vehicles,
 } from '../db/schema';
@@ -34,8 +37,29 @@ class PromotionDto {
   @IsISO8601() endsAt: string;
   @IsOptional() @IsInt() @Min(1) usageLimit?: number;
 }
+
+function checkPromotion(dto: PromotionDto) {
+  if (dto.kind === 'PERCENT' && dto.value > 100) throw new BadRequestException('A percentage discount cannot exceed 100');
+  if (new Date(dto.endsAt) <= new Date(dto.startsAt)) throw new BadRequestException('The end date must be after the start date');
+  if (!dto.autoApply && !dto.code) throw new BadRequestException('A promotion needs a code unless it applies automatically');
+  if (dto.autoApply && dto.code) throw new BadRequestException('Automatic offers have no code');
+}
+class AdminCancelDto {
+  @IsString() @Length(3, 200) reason: string;
+}
+class VerifyDto {
+  @IsBoolean() verified: boolean;
+}
+class SuspendDto {
+  @IsBoolean() suspended: boolean;
+}
+class ActiveDto {
+  @IsBoolean() active: boolean;
+}
+const TRIP_STATUSES = [...trips.status.enumValues, 'ACTIVE'];
+const CATEGORIES = pricingRules.category.enumValues;
 class ListDto {
-  @IsOptional() @IsString() status?: string;
+  @IsOptional() @IsIn(TRIP_STATUSES) status?: string;
   @IsOptional() @IsString() q?: string;
   @IsOptional() @IsIn(['PASSENGER', 'DRIVER', 'ADMIN']) role?: 'PASSENGER' | 'DRIVER' | 'ADMIN';
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(200) limit?: number;
@@ -48,6 +72,8 @@ export class AdminController {
     @Inject(DB) private readonly db: Database,
     private readonly locations: LocationService,
     private readonly tripsService: TripsService,
+    private readonly realtime: RealtimeService,
+    @Inject(REDIS) private readonly redis: Redis,
   ) {}
 
   @Get('overview')
@@ -102,6 +128,11 @@ export class AdminController {
     };
   }
 
+  @Post('trips/:id/cancel')
+  cancelTrip(@CurrentUser() admin: AuthUser, @Param('id', new ParseUUIDPipe()) id: string, @Body() body: AdminCancelDto) {
+    return this.tripsService.adminCancel(admin.sub, id, body.reason);
+  }
+
   @Get('users')
   async listUsers(@Query() q: ListDto) {
     const conds = [];
@@ -121,18 +152,27 @@ export class AdminController {
   }
 
   @Patch('drivers/:id/verify')
-  async verify(@Param('id', new ParseUUIDPipe()) id: string, @Body() body: { verified: boolean }) {
-    const [d] = await this.db.update(drivers).set({ verified: !!body.verified }).where(eq(drivers.userId, id)).returning();
-    if (!d) throw new NotFoundException();
-    await this.db.update(users).set({ identityVerified: !!body.verified }).where(eq(users.id, id));
-    if (!body.verified) await this.locations.goOffline(id).catch(() => undefined);
+  async verify(@Param('id', new ParseUUIDPipe()) id: string, @Body() body: VerifyDto) {
+    const [d] = await this.db.update(drivers).set({ verified: body.verified }).where(eq(drivers.userId, id)).returning();
+    if (!d) throw new NotFoundException('Driver not found');
+    await this.db.update(users).set({ identityVerified: body.verified }).where(eq(users.id, id));
+    // Revoked drivers go offline now; one on a trip finishes it and gets no further offers.
+    if (!body.verified) await this.locations.goOffline(id).catch(() => this.locations.removeFromPool(id));
     return d;
   }
 
   @Patch('users/:id/suspend')
-  async suspend(@Param('id', new ParseUUIDPipe()) id: string, @Body() body: { suspended: boolean }) {
-    const [u] = await this.db.update(users).set({ suspended: !!body.suspended }).where(eq(users.id, id)).returning();
-    if (!u) throw new NotFoundException();
+  async suspend(@CurrentUser() admin: AuthUser, @Param('id', new ParseUUIDPipe()) id: string, @Body() body: SuspendDto) {
+    if (id === admin.sub) throw new BadRequestException('You cannot suspend your own account');
+    const [u] = await this.db.update(users).set({ suspended: body.suspended }).where(eq(users.id, id)).returning();
+    if (!u) throw new NotFoundException('User not found');
+    if (body.suspended) {
+      await this.redis.set(suspendedKey(id), '1');
+      if (u.role === 'DRIVER') await this.locations.goOffline(id).catch(() => this.locations.removeFromPool(id));
+      this.realtime.disconnectUser(id);
+    } else {
+      await this.redis.del(suspendedKey(id));
+    }
     return { id: u.id, suspended: u.suspended };
   }
 
@@ -143,9 +183,11 @@ export class AdminController {
 
   @Put('pricing/:category')
   async updatePricing(@Param('category') category: string, @Body() dto: PricingDto) {
+    if (!(CATEGORIES as readonly string[]).includes(category)) throw new NotFoundException('Unknown category');
+    if (!Object.keys(dto).length) throw new BadRequestException('Nothing to update');
     const [r] = await this.db.update(pricingRules).set(dto)
-      .where(eq(pricingRules.category, category as (typeof pricingRules.category.enumValues)[number])).returning();
-    if (!r) throw new NotFoundException();
+      .where(eq(pricingRules.category, category as (typeof CATEGORIES)[number])).returning();
+    if (!r) throw new NotFoundException('Unknown category');
     return r;
   }
 
@@ -156,6 +198,7 @@ export class AdminController {
 
   @Post('promotions')
   async createPromotion(@Body() dto: PromotionDto) {
+    checkPromotion(dto);
     const [p] = await this.db.insert(promotions).values({
       ...dto, code: dto.code ? dto.code.toUpperCase() : null,
       startsAt: new Date(dto.startsAt), endsAt: new Date(dto.endsAt),
@@ -164,8 +207,9 @@ export class AdminController {
   }
 
   @Patch('promotions/:id')
-  async togglePromotion(@Param('id', new ParseUUIDPipe()) id: string, @Body() body: { active: boolean }) {
-    const [p] = await this.db.update(promotions).set({ active: !!body.active }).where(eq(promotions.id, id)).returning();
+  async togglePromotion(@Param('id', new ParseUUIDPipe()) id: string, @Body() body: ActiveDto) {
+    const [p] = await this.db.update(promotions).set({ active: body.active }).where(eq(promotions.id, id)).returning();
+    if (!p) throw new NotFoundException('Promotion not found');
     return p;
   }
 
@@ -177,6 +221,7 @@ export class AdminController {
   @Patch('incidents/:id/resolve')
   async resolve(@Param('id', new ParseUUIDPipe()) id: string) {
     const [i] = await this.db.update(safetyIncidents).set({ resolved: true }).where(eq(safetyIncidents.id, id)).returning();
+    if (!i) throw new NotFoundException('Incident not found');
     return i;
   }
 

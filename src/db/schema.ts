@@ -3,8 +3,9 @@
 // Live driver positions are NOT stored here: they live in Redis (see src/dispatch).
 import {
   pgTable, pgEnum, uuid, text, integer, boolean, timestamp, doublePrecision,
-  jsonb, uniqueIndex, index, primaryKey,
+  jsonb, uniqueIndex, index, primaryKey, unique,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 export const roleEnum = pgEnum('role', ['PASSENGER', 'DRIVER', 'ADMIN']);
 export const serviceTypeEnum = pgEnum('service_type', ['RIDE', 'DELIVERY']);
@@ -166,6 +167,12 @@ export const trips = pgTable('trips', {
   index('trips_passenger_idx').on(t.passengerId, t.requestedAt),
   index('trips_driver_idx').on(t.driverId, t.requestedAt),
   index('trips_status_sched_idx').on(t.status, t.scheduledFor),
+  // The database itself guarantees one active trip per passenger and per driver,
+  // whatever races happen between API instances.
+  uniqueIndex('trips_one_active_per_passenger').on(t.passengerId)
+    .where(sql`status in ('SEARCHING', 'DRIVER_ASSIGNED', 'DRIVER_ARRIVED', 'IN_PROGRESS')`),
+  uniqueIndex('trips_one_active_per_driver').on(t.driverId)
+    .where(sql`status in ('DRIVER_ASSIGNED', 'DRIVER_ARRIVED', 'IN_PROGRESS')`),
 ]);
 
 export const tripStops = pgTable('trip_stops', {
@@ -206,7 +213,8 @@ export const ledgerAccounts = pgTable('ledger_accounts', {
   type: ledgerAccountTypeEnum('type').notNull(),
   currency: text('currency').notNull().default('GHS'),
   createdAt: createdAt(),
-}, (t) => [uniqueIndex('ledger_accounts_owner_type_uq').on(t.ownerId, t.type)]);
+  // NULLS NOT DISTINCT: platform accounts (owner null) must be unique per type too.
+}, (t) => [unique('ledger_accounts_owner_type_uq').on(t.ownerId, t.type).nullsNotDistinct()]);
 
 export const ledgerTransactions = pgTable('ledger_transactions', {
   id: uuid('id').primaryKey().defaultRandom(),

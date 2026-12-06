@@ -1,11 +1,18 @@
 import { BadRequestException, Inject, Injectable } from '@nestjs/common';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { DB, Database, Tx } from '../db/db.module';
+import { envInt } from '../common/env';
 import { ledgerAccounts, ledgerEntries, ledgerTransactions, Trip } from '../db/schema';
 
 type AccountType = (typeof ledgerAccounts.$inferSelect)['type'];
 
 export const COMMISSION_RATE = 0.2;
+
+/**
+ * How much commission (pesewas) a driver may owe from cash trips before they stop getting
+ * offers and cannot go online. Default GH₵200. Set DRIVER_MAX_DEBT=0 to require settling every cedi.
+ */
+export const driverMaxDebt = () => envInt('DRIVER_MAX_DEBT', 20_000);
 
 /**
  * Double-entry ledger. Sign convention: an account's balance is the sum of its entries.
@@ -42,6 +49,11 @@ export class LedgerService {
     const nonZero = lines.filter((l) => l.amount !== 0);
     if (nonZero.length) await tx.insert(ledgerEntries).values(nonZero.map((l) => ({ ...l, transactionId: t.id })));
     return true;
+  }
+
+  /** True if the driver owes more commission than allowed (their wallet is below -limit). */
+  async driverOverDebtLimit(driverId: string): Promise<boolean> {
+    return (await this.walletBalance(driverId, 'DRIVER_WALLET')) < -driverMaxDebt();
   }
 
   async walletBalance(userId: string, type: 'PASSENGER_WALLET' | 'DRIVER_WALLET') {

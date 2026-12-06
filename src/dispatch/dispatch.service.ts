@@ -1,31 +1,31 @@
 import {
   ConflictException, Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit,
 } from '@nestjs/common';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import Redis from 'ioredis';
 import { DB, Database } from '../db/db.module';
 import { REDIS } from '../common/redis.module';
-import { drivers, Trip } from '../db/schema';
+import { drivers, Trip, users } from '../db/schema';
 import { MapsService } from '../maps/maps.service';
-import { LocationService } from '../realtime/location.service';
+import { LedgerService } from '../payments/ledger.service';
+import { CLAIM_OFFER, LocationService } from '../realtime/location.service';
 import { RealtimeService } from '../realtime/realtime.service';
 import { transition } from '../trips/trip-state';
 import { TripViewService } from '../trips/trip-view.service';
+import { isSuspended } from '../common/auth';
 
 type OfferResult = 'accepted' | 'declined' | 'cancelled' | 'timeout';
 
 const OFFER_TIMEOUT_S = 15;
 const SEARCH_DEADLINE_MS = 3 * 60_000;
 const RADII_M = [2000, 4000, 7000];
+const RUN_LOCK_S = 240;
+// After an offer times out but someone already claimed it (a late accept or decline),
+// wait this long for their result before moving on.
+const LATE_RESULT_WAIT_MS = 10_000;
 
-// Deletes the offer only if it still belongs to this driver. Atomic, so a late accept
-// and the timeout can never both win.
-const CLAIM_OFFER = `
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  redis.call('DEL', KEYS[1])
-  return 1
-end
-return 0`;
+/** Drivers who declined, missed or cancelled this trip. Kept in Redis so restarts and re-dispatch skip them. */
+export const declinedKey = (tripId: string) => `dispatch:declined:${tripId}`;
 
 /**
  * Matches a trip to a driver.
@@ -39,6 +39,8 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger(DispatchService.name);
   private sub!: Redis;
   private readonly waiters = new Map<string, (r: OfferResult) => void>();
+  private readonly running = new Set<string>();
+  private stopping = false;
 
   constructor(
     @Inject(DB) private readonly db: Database,
@@ -47,6 +49,7 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     private readonly realtime: RealtimeService,
     private readonly views: TripViewService,
     private readonly maps: MapsService,
+    private readonly ledger: LedgerService,
   ) {}
 
   async onModuleInit() {
@@ -58,12 +61,20 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  /**
+   * On shutdown, stop matching and release this instance's run locks, so the orphan
+   * recovery job on another instance (or after restart) takes over within seconds.
+   */
   async onModuleDestroy() {
+    this.stopping = true;
+    for (const resolve of this.waiters.values()) resolve('cancelled');
+    for (const tripId of this.running) await this.redis.del(`dispatch:running:${tripId}`).catch(() => undefined);
     await this.sub?.quit();
   }
 
   /** Starts matching in the background. Safe to call twice: a Redis lock keeps one loop per trip. */
   start(tripId: string) {
+    if (this.stopping) return;
     this.run(tripId).catch((err) => this.log.error(`Dispatch failed for ${tripId}: ${err.stack ?? err}`));
   }
 
@@ -72,17 +83,23 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     await this.redis.publish(`dispatch:resolved:${tripId}`, result);
   }
 
+  /** Never offer this trip to the driver again (they declined, missed or cancelled it). */
+  async exclude(tripId: string, driverId: string) {
+    await this.redis.multi().sadd(declinedKey(tripId), driverId).expire(declinedKey(tripId), 3600).exec();
+  }
+
   private async run(tripId: string) {
     const runKey = `dispatch:running:${tripId}`;
-    if (!(await this.redis.set(runKey, '1', 'EX', 240, 'NX'))) return;
+    if (!(await this.redis.set(runKey, '1', 'EX', RUN_LOCK_S, 'NX'))) return;
+    this.running.add(tripId);
     try {
       const deadline = Date.now() + SEARCH_DEADLINE_MS;
-      const declined = new Set<string>();
       let radiusIdx = 0;
 
-      while (Date.now() < deadline) {
+      while (Date.now() < deadline && !this.stopping) {
         const trip = await this.views.load(tripId);
         if (trip.status !== 'SEARCHING') return;
+        const declined = new Set(await this.redis.smembers(declinedKey(tripId)));
         const pickup = { lat: trip.pickupLat, lng: trip.pickupLng };
         const candidates = (await this.locations.nearby(trip.category, pickup, RADII_M[radiusIdx], 8))
           .filter((c) => !declined.has(c.driverId));
@@ -93,19 +110,43 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
           continue;
         }
 
+        let offered = false;
         for (const c of candidates) {
-          if (Date.now() >= deadline) break;
+          if (Date.now() >= deadline || this.stopping) break;
+          if (!(await this.eligible(c.driverId))) continue;
+          offered = true;
           const result = await this.offer(trip, c.driverId, c.distanceM, this.maps.etaS(c, pickup));
           if (result === 'accepted' || result === 'cancelled') return;
-          declined.add(c.driverId);
+          await this.exclude(tripId, c.driverId);
+          // Re-read the trip before the next offer: it may have been cancelled meanwhile.
+          if ((await this.views.load(tripId)).status !== 'SEARCHING') return;
         }
+        if (!offered) await sleep(2000); // everyone nearby was busy or ineligible
       }
+      if (this.stopping) return; // another instance takes over via recovery
 
       const trip = await transition(this.db, tripId, ['SEARCHING'], 'NO_DRIVERS').catch(() => null);
       if (trip) this.realtime.toUser(trip.passengerId, 'trip:updated', await this.views.view(trip, 'PASSENGER'));
     } finally {
-      await this.redis.del(runKey);
+      this.running.delete(tripId);
+      await this.redis.del(runKey).catch(() => undefined);
     }
+  }
+
+  /**
+   * A driver may get offers only if they are verified, online, not suspended, not already
+   * on a trip and do not owe more commission than the allowed limit.
+   */
+  private async eligible(driverId: string): Promise<boolean> {
+    if (await this.redis.exists(`driver:trip:${driverId}`)) return false;
+    if (await isSuspended(this.redis, driverId)) return false;
+    const [d] = await this.db.select({ verified: drivers.verified, status: drivers.status, suspended: users.suspended })
+      .from(drivers).innerJoin(users, eq(users.id, drivers.userId)).where(eq(drivers.userId, driverId));
+    if (!d || !d.verified || d.suspended || d.status !== 'ONLINE') {
+      await this.locations.removeFromPool(driverId);
+      return false;
+    }
+    return !(await this.ledger.driverOverDebtLimit(driverId));
   }
 
   private async offer(trip: Trip, driverId: string, distanceM: number, etaS: number): Promise<OfferResult> {
@@ -114,27 +155,35 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     await this.locations.removeFromPool(driverId);
     await this.redis.set(`offer:${trip.id}`, driverId, 'EX', OFFER_TIMEOUT_S + 1);
 
-    const passenger = (await this.views.view(trip, 'DRIVER')).passenger;
+    const { passenger, stops } = await this.views.view(trip, 'DRIVER');
     this.realtime.toUser(driverId, 'trip:offer', {
       tripId: trip.id, expiresInS: OFFER_TIMEOUT_S, category: trip.category, serviceType: trip.serviceType,
       paymentMethod: trip.paymentMethod, fare: trip.quotedFare, currency: 'GHS',
       pickup: { address: trip.pickupAddress, lat: trip.pickupLat, lng: trip.pickupLng },
       dropoff: { address: trip.dropoffAddress, lat: trip.dropoffLat, lng: trip.dropoffLng },
-      tripDistanceM: trip.distanceM, toPickupM: distanceM, toPickupEtaS: etaS, passengerRating: passenger.rating,
+      stops: stops.map((s) => ({ address: s.address, lat: s.lat, lng: s.lng })),
+      tripDistanceM: trip.distanceM, tripDurationS: trip.durationS,
+      toPickupM: distanceM, toPickupEtaS: etaS, passengerName: passenger.name, passengerRating: passenger.rating,
     });
 
-    const result = await new Promise<OfferResult>((resolve) => {
-      const timer = setTimeout(() => resolve('timeout'), OFFER_TIMEOUT_S * 1000);
-      this.waiters.set(trip.id, (r) => {
-        clearTimeout(timer);
-        resolve(r);
-      });
-    });
+    let resolveFn!: (r: OfferResult) => void;
+    const signalled = new Promise<OfferResult>((resolve) => (resolveFn = resolve));
+    this.waiters.set(trip.id, resolveFn);
+
+    let result = await Promise.race([signalled, sleep(OFFER_TIMEOUT_S * 1000).then(() => 'timeout' as const)]);
+    if (result === 'timeout') {
+      // Expire the offer, unless the driver claimed it a moment ago (late accept or decline).
+      // In that case wait for their result rather than offering the trip to someone else.
+      const expired = (await this.redis.eval(CLAIM_OFFER, 1, `offer:${trip.id}`, driverId)) === 1;
+      if (!expired) {
+        result = await Promise.race([signalled, sleep(LATE_RESULT_WAIT_MS).then(() => 'timeout' as const)]);
+      }
+    }
     this.waiters.delete(trip.id);
 
     if (result !== 'accepted') {
-      // Expire the offer if the driver never answered; release the lock only if it is still ours.
       await this.redis.eval(CLAIM_OFFER, 1, `offer:${trip.id}`, driverId);
+      // Release the lock only if it is still ours.
       if ((await this.redis.get(`driver:lock:${driverId}`)) === trip.id) await this.redis.del(`driver:lock:${driverId}`);
       this.realtime.toUser(driverId, 'trip:offer_expired', { tripId: trip.id });
     }
@@ -145,10 +194,15 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     const claimed = await this.redis.eval(CLAIM_OFFER, 1, `offer:${tripId}`, driverId);
     if (claimed !== 1) throw new ConflictException('This offer has expired');
     try {
+      if (!(await this.redis.exists(`driver:category:${driverId}`))) {
+        throw new ConflictException('Go online to accept trips');
+      }
       const trip = await this.db.transaction(async (tx) => {
-        const t = await transition(tx, tripId, ['SEARCHING'], 'DRIVER_ASSIGNED', { driverId, assignedAt: new Date() }, driverId);
-        await tx.update(drivers).set({ status: 'ON_TRIP' }).where(eq(drivers.userId, driverId));
-        return t;
+        // The driver must still be free; this also guards against two trips at once.
+        const [d] = await tx.update(drivers).set({ status: 'ON_TRIP' })
+          .where(and(eq(drivers.userId, driverId), eq(drivers.status, 'ONLINE'))).returning({ id: drivers.userId });
+        if (!d) throw new ConflictException('You are not available for new trips');
+        return transition(tx, tripId, ['SEARCHING'], 'DRIVER_ASSIGNED', { driverId, assignedAt: new Date() }, driverId);
       });
       await this.locations.setActiveTrip(driverId, trip.id, trip.passengerId);
       await this.redis.del(`driver:lock:${driverId}`);
@@ -156,7 +210,8 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
       await this.broadcast(trip);
       return this.views.view(trip, 'DRIVER');
     } catch (err) {
-      await this.signal(tripId, 'cancelled');
+      // The loop re-reads the trip: if it is still searching, the next driver gets the offer.
+      await this.signal(tripId, 'declined');
       throw err;
     }
   }
@@ -174,4 +229,4 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
   }
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));

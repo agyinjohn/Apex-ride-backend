@@ -1,4 +1,4 @@
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, HttpException, HttpStatus, Inject, Injectable } from '@nestjs/common';
 import { and, asc, eq, gte, isNull, lte, or, sql } from 'drizzle-orm';
 import Redis from 'ioredis';
 import { DB, Database, Tx } from '../db/db.module';
@@ -10,6 +10,8 @@ import { PricingRule, Promotion, RideCategory, StopInput, pricingRules, promotio
 
 export const QUOTE_TTL_MS = 5 * 60_000;
 const SURGE_CAP = 2.0;
+const DEMAND_WINDOW_MS = 5 * 60_000;
+const QUOTE_LIMIT = 30; // price requests per passenger per 5 minutes (each may call the maps API)
 
 export type Place = LatLng & { address: string };
 
@@ -43,13 +45,19 @@ export class PricingService {
   }
 
   /**
-   * Surge from demand (quote requests in the last 5 minutes in this ~1 km zone)
-   * against supply (free drivers within 3 km). Rounded to 0.1, capped at 2.0x.
+   * Surge from demand (distinct people asking for prices in the last 5 minutes in this
+   * ~1 km zone) against supply (free drivers within 3 km). Rounded to 0.1, capped at 2.0x.
+   * Demand counts people, not requests, so refreshing the price never raises it.
    */
-  async surgeAt(p: LatLng): Promise<number> {
+  async surgeAt(p: LatLng, userId: string): Promise<number> {
     const key = `demand:${zoneId(p)}`;
-    const demand = await this.redis.incr(key);
-    if (demand === 1) await this.redis.expire(key, 300);
+    const now = Date.now();
+    const [, , [, demand]] = (await this.redis.multi()
+      .zadd(key, now, userId)
+      .zremrangebyscore(key, 0, now - DEMAND_WINDOW_MS)
+      .zcard(key)
+      .pexpire(key, DEMAND_WINDOW_MS)
+      .exec()) as [unknown, unknown, [unknown, number], unknown];
     const supply = await this.locations.supplyNear(p, 3000);
     const ratio = demand / Math.max(supply, 1);
     if (ratio <= 1.5) return 1;
@@ -75,11 +83,15 @@ export class PricingService {
   /** One route lookup, then one locked quote per active category. */
   async createQuotes(userId: string, pickup: Place, dropoff: Place, stops: StopInput[] = [], promoCode?: string) {
     if (stops.length > 2) throw new BadRequestException('At most 2 extra stops');
+    const limitKey = `quotes:count:${userId}`;
+    const n = await this.redis.incr(limitKey);
+    if (n === 1) await this.redis.expire(limitKey, 300);
+    if (n > QUOTE_LIMIT) throw new HttpException('Too many price requests. Wait a minute and try again.', HttpStatus.TOO_MANY_REQUESTS);
     const route = await this.maps.route([pickup, ...stops, dropoff]);
     if (route.distanceM < 200) throw new BadRequestException('Pickup and drop-off are too close');
     if (route.distanceM > 150_000) throw new BadRequestException('Trip is outside the service area');
 
-    const [rules, surge, promo] = await Promise.all([this.rules(), this.surgeAt(pickup), this.findPromotion(promoCode)]);
+    const [rules, surge, promo] = await Promise.all([this.rules(), this.surgeAt(pickup, userId), this.findPromotion(promoCode)]);
     const expiresAt = new Date(Date.now() + QUOTE_TTL_MS);
 
     const options = [];

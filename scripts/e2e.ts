@@ -1,6 +1,7 @@
 // End-to-end check of the main flows against a running API.
 // Usage: npm run dev (in one terminal), then: npm run e2e
 import 'dotenv/config';
+import { createHmac } from 'crypto';
 import { io, Socket } from 'socket.io-client';
 
 const API = process.env.API_URL ?? `http://localhost:${process.env.PORT ?? 3000}`;
@@ -54,7 +55,17 @@ const ACCRA_MALL = { address: 'Accra Mall, Spintex Road', lat: 5.6214, lng: -0.1
 const MAKOLA = { address: 'Makola Market, Accra Central', lat: 5.5495, lng: -0.2087 };
 const OSU = { address: 'Oxford Street, Osu', lat: 5.5560, lng: -0.1822 };
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Resolves true if the event arrives within `ms`, false otherwise. */
+function arrives(s: Socket, event: string, pred: (p: any) => boolean, ms: number) {
+  return waitFor(s, event, pred, ms).then(() => true, () => false);
+}
+
 async function main() {
+  const health = await call('GET', '/health');
+  check(health.status === 200 && health.data.db === 'up' && health.data.redis === 'up', 'health check reports database and Redis');
+
   // --- Auth hardening ---
   const bad = await call('POST', '/auth/otp/request', undefined, { phone: '12345' });
   check(bad.status === 400, 'rejects invalid phone numbers');
@@ -82,6 +93,9 @@ async function main() {
   check(ack.ok, 'driver location accepted over socket');
   const spoof = await dSock.emitWithAck('driver:location', { lat: 6.69, lng: -1.62 }); // Kumasi, 1 second later
   check(!spoof.ok, 'implausible GPS jump is rejected');
+  // Like the driver app, send a heartbeat every 4 seconds so the driver never looks stale.
+  const dPos = { lat: OSU.lat + 0.0001, lng: OSU.lng };
+  const heartbeat = setInterval(() => dSock.emit('driver:location', { ...dPos, heading: 0 }), 4000);
 
   // --- Quotes ---
   const quotes = await call('POST', '/quotes', pToken, { pickup: OSU, dropoff: ACCRA_MALL });
@@ -116,7 +130,8 @@ async function main() {
 
   // --- Live location relay, arrival, PIN, completion ---
   const locP = waitFor(pSock, 'trip:driver_location');
-  await dSock.emitWithAck('driver:location', { lat: OSU.lat + 0.0005, lng: OSU.lng, heading: 180 });
+  dPos.lat = OSU.lat + 0.0005;
+  await dSock.emitWithAck('driver:location', { ...dPos, heading: 180 });
   check((await locP).tripId === trip.data.id, 'passenger receives live driver location');
 
   const early = await call('POST', `/trips/${trip.data.id}/arrive`, dToken);
@@ -134,8 +149,14 @@ async function main() {
   const edit = await call('POST', `/trips/${trip.data.id}/route`, pToken, { stops: [MAKOLA] });
   check(edit.status === 201 && edit.data.fare > eco.total, `adding a stop re-prices the trip (GH₵${edit.data.fare / 100})`);
 
+  const carChange = await call('PUT', '/drivers/me/vehicle', dToken, { make: 'Kia', model: 'Rio', color: 'Red', plate: 'GE 7734-21', category: 'ECONOMY' });
+  check(carChange.status === 400, 'driver cannot change vehicle during a trip');
+
   const done = await call('POST', `/trips/${trip.data.id}/complete`, dToken);
   check(done.data.status === 'COMPLETED' && done.data.commission === Math.round(done.data.fare * 0.2), 'trip completes with 20% commission');
+  const audit = await call('GET', `/admin/trips/${trip.data.id}`, adminToken);
+  const endEvent = audit.data.events.find((e: any) => e.type === 'status:COMPLETED');
+  check(endEvent?.data?.endedAwayFromDropoff === true && endEvent.data.toDropoffM > 1000, 'trip ended far from drop-off is flagged');
 
   const r1 = await call('POST', `/trips/${trip.data.id}/rate`, pToken, { stars: 5, comment: 'Smooth ride' });
   const r2 = await call('POST', `/trips/${trip.data.id}/rate`, pToken, { stars: 1 });
@@ -152,6 +173,17 @@ async function main() {
   check(confirm2.data.balance === 20000, 'payment confirmation is idempotent');
   const forged = await call('POST', '/payments/webhook/paystack', undefined, { event: 'charge.success', data: { reference: topup.data.reference, amount: 999999 } });
   check(forged.status === 401, 'unsigned payment webhook is rejected');
+  const secret = process.env.PAYSTACK_SECRET_KEY;
+  if (secret) {
+    const t2 = await call('POST', '/wallet/topup', pToken, { amount: 5000 });
+    const body = JSON.stringify({ event: 'charge.success', data: { reference: t2.data.reference, amount: 1 } });
+    const res = await fetch(`${API}/payments/webhook/paystack`, {
+      method: 'POST', body,
+      headers: { 'content-type': 'application/json', 'x-paystack-signature': createHmac('sha512', secret).update(body).digest('hex') },
+    });
+    const w = await call('GET', '/wallet', pToken);
+    check(res.status === 200 && w.data.balance === 20000, 'signed webhook with the wrong amount is acknowledged but not credited');
+  }
 
   const q2 = await call('POST', '/quotes', pToken, { pickup: OSU, dropoff: MAKOLA });
   const eco2 = q2.data.options.find((o: any) => o.category === 'ECONOMY');
@@ -176,6 +208,72 @@ async function main() {
   check(cancelled.data.status === 'CANCELLED', 'passenger cancels while searching');
   check((await expiredP).tripId === trip3.data.id, 'driver offer is withdrawn on cancel');
 
+  // --- Double tap: two requests at once create only one trip ---
+  const qa = await call('POST', '/quotes', pToken, { pickup: OSU, dropoff: ACCRA_MALL });
+  for (let i = 0; i < 5; i++) await call('POST', '/quotes', pToken, { pickup: OSU, dropoff: ACCRA_MALL });
+  const qb = await call('POST', '/quotes', pToken, { pickup: OSU, dropoff: MAKOLA });
+  check(qb.data.surgeMultiplier === qa.data.surgeMultiplier, 'refreshing prices does not raise surge');
+  const [ra, rb] = await Promise.all([
+    call('POST', '/trips', pToken, { quoteId: qa.data.options[0].quoteId, paymentMethod: 'CASH' }),
+    call('POST', '/trips', pToken, { quoteId: qb.data.options[0].quoteId, paymentMethod: 'CASH' }),
+  ]);
+  check([ra.status, rb.status].sort().join() === '201,400', 'two requests at once create only one trip');
+  const dup = ra.status === 201 ? ra : rb;
+  await call('POST', `/trips/${dup.data.id}/cancel`, pToken);
+  await sleep(500);
+
+  // --- Promotion use is given back when a trip is cancelled ---
+  const promoUses = async () => (await call('GET', '/admin/promotions', adminToken)).data.find((p: any) => p.autoApply)?.usedCount;
+  const usesBefore = await promoUses();
+  const qp = await call('POST', '/quotes', pToken, { pickup: OSU, dropoff: ACCRA_MALL });
+  const promoOpt = qp.data.options.find((o: any) => o.discount > 0);
+  const tp = await call('POST', '/trips', pToken, { quoteId: promoOpt.quoteId, paymentMethod: 'CASH' });
+  const usesDuring = await promoUses();
+  await call('POST', `/trips/${tp.data.id}/cancel`, pToken);
+  check(usesDuring === usesBefore + 1 && (await promoUses()) === usesBefore, 'promotion use is counted, then given back on cancel');
+  await sleep(500);
+
+  // --- A driver who cancels is not offered the same trip again ---
+  const q4 = await call('POST', '/quotes', pToken, { pickup: OSU, dropoff: ACCRA_MALL });
+  const eco4 = q4.data.options.find((o: any) => o.category === 'ECONOMY');
+  const offer4P = waitFor(dSock, 'trip:offer');
+  const trip4 = await call('POST', '/trips', pToken, { quoteId: eco4.quoteId, paymentMethod: 'CASH' });
+  await offer4P;
+  await call('POST', `/trips/${trip4.data.id}/accept`, dToken);
+  const backToSearch = waitFor(pSock, 'trip:updated', (t: any) => t.id === trip4.data.id && t.status === 'SEARCHING');
+  const dCancel = await call('POST', `/trips/${trip4.data.id}/cancel`, dToken, { reason: 'Car trouble' });
+  check(dCancel.status === 201 && (await backToSearch).driver === null, 'driver cancel sends the trip back to searching');
+  const reoffered = await arrives(dSock, 'trip:offer', (o: any) => o.tripId === trip4.data.id, 4000);
+  check(!reoffered, 'the driver who cancelled is not offered the same trip again');
+  await call('POST', `/trips/${trip4.data.id}/cancel`, pToken);
+
+  // --- Admin input validation ---
+  const badVerify = await call('PATCH', `/admin/drivers/${assigned.driver.id}/verify`, adminToken, { verified: 'false' });
+  check(badVerify.status === 400, 'admin endpoints validate their input');
+  const badCat = await call('PUT', '/admin/pricing/BOAT', adminToken, { baseFare: 100 });
+  check(badCat.status === 404, 'unknown pricing category is a 404');
+  const badPromo = await call('POST', '/admin/promotions', adminToken, {
+    code: 'TOOMUCH', title: 'Too much', kind: 'PERCENT', value: 150, autoApply: false,
+    startsAt: new Date().toISOString(), endsAt: new Date(Date.now() + 86400_000).toISOString(),
+  });
+  check(badPromo.status === 400, 'percentage promotions cannot exceed 100%');
+
+  // --- Suspension takes effect immediately ---
+  const strangerMe = await call('GET', '/me', stranger);
+  await call('PATCH', `/admin/users/${strangerMe.data.id}/suspend`, adminToken, { suspended: true });
+  const blocked = await call('GET', '/me', stranger);
+  check(blocked.status === 403, 'a suspended account is locked out at once, even with a valid token');
+  const sockRefused = await connect(stranger).then((s) => new Promise<boolean>((res) => {
+    s.on('disconnect', () => res(true));
+    setTimeout(() => { s.close(); res(false); }, 1500);
+  }), () => true);
+  check(sockRefused, 'a suspended account cannot keep a live connection');
+  await call('PATCH', `/admin/users/${strangerMe.data.id}/suspend`, adminToken, { suspended: false });
+  check((await call('GET', '/me', stranger)).status === 200, 'unsuspending restores access');
+
+  const profile = await call('GET', '/drivers/me', dToken);
+  check(profile.data.canGoOnline === true && Array.isArray(profile.data.blockers), 'driver profile says whether they can go online');
+
   // --- Admin ---
   const overview = await call('GET', '/admin/overview', adminToken);
   check(overview.status === 200 && overview.data.driversOnline >= 1, 'admin overview');
@@ -183,9 +281,24 @@ async function main() {
   check(ledger.data.unbalanced.length === 0, `ledger balanced (platform revenue GH₵${ledger.data.platformRevenue / 100})`);
   const events = await call('GET', `/admin/trips/${trip.data.id}`, adminToken);
   check(events.data.events.length >= 6, `trip audit trail recorded (${events.data.events.length} events)`);
+  const stuck = await call('POST', '/quotes', pToken, { pickup: OSU, dropoff: MAKOLA });
+  const stuckOffer = waitFor(dSock, 'trip:offer');
+  const t5 = await call('POST', '/trips', pToken, { quoteId: stuck.data.options[0].quoteId, paymentMethod: 'CASH' });
+  await stuckOffer;
+  await call('POST', `/trips/${t5.data.id}/accept`, dToken);
+  await call('POST', `/trips/${t5.data.id}/arrive`, dToken);
+  const v5 = await call('GET', `/trips/${t5.data.id}`, pToken);
+  await call('POST', `/trips/${t5.data.id}/start`, dToken, { pin: v5.data.pickupPin });
+  const pCantCancel = await call('POST', `/trips/${t5.data.id}/cancel`, pToken);
+  const adminCancel = await call('POST', `/admin/trips/${t5.data.id}/cancel`, adminToken, { reason: 'Driver phone died' });
+  const freeAgain = await call('GET', '/drivers/me', dToken);
+  check(pCantCancel.status === 409 && adminCancel.data.status === 'CANCELLED' && freeAgain.data.status === 'ONLINE',
+    'admin can end a stuck trip in progress and the driver is freed');
+
   const notAdmin = await call('GET', '/admin/overview', pToken);
   check(notAdmin.status === 403, 'passengers cannot reach admin endpoints');
 
+  clearInterval(heartbeat);
   await call('POST', '/drivers/me/offline', dToken);
   dSock.close();
   pSock.close();

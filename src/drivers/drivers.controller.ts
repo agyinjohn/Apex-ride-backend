@@ -1,10 +1,11 @@
-import { Body, Controller, Get, Inject, Post, Put } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Inject, Post, Put } from '@nestjs/common';
 import { IsIn, IsLatitude, IsLongitude, IsNumber, IsOptional, IsString, Length, Matches } from 'class-validator';
-import { and, eq, gte, sql } from 'drizzle-orm';
+import { and, eq, gte, inArray, sql } from 'drizzle-orm';
+import { ACTIVE_STATUSES } from '../trips/trip-state';
 import { DB, Database } from '../db/db.module';
 import { AuthUser, CurrentUser, Roles } from '../common/auth';
 import { drivers, trips, vehicles } from '../db/schema';
-import { LedgerService } from '../payments/ledger.service';
+import { LedgerService, driverMaxDebt } from '../payments/ledger.service';
 import { LocationService } from '../realtime/location.service';
 
 class VehicleDto {
@@ -36,27 +37,55 @@ export class DriversController {
   async profile(@CurrentUser() u: AuthUser) {
     const [d] = await this.db.select().from(drivers).where(eq(drivers.userId, u.sub));
     const [v] = await this.db.select().from(vehicles).where(eq(vehicles.driverId, u.sub));
-    return { ...d, vehicle: v ?? null };
+    const balance = await this.ledger.walletBalance(u.sub, 'DRIVER_WALLET');
+    // Everything stopping the driver from going online, so the app can say what to do next.
+    const blockers: string[] = [];
+    if (!v) blockers.push('ADD_VEHICLE');
+    if (!d.licenseNo) blockers.push('ADD_LICENSE');
+    if (!d.verified) blockers.push('AWAITING_VERIFICATION');
+    if (balance < -driverMaxDebt()) blockers.push('COMMISSION_OWED');
+    return {
+      ...d, vehicle: v ?? null, walletBalance: balance, maxDebt: driverMaxDebt(), currency: 'GHS',
+      canGoOnline: blockers.every((b) => b === 'ADD_LICENSE'), blockers,
+    };
   }
 
   @Put('license')
   async license(@CurrentUser() u: AuthUser, @Body() dto: LicenseDto) {
-    await this.db.update(drivers).set({ licenseNo: dto.licenseNo }).where(eq(drivers.userId, u.sub));
+    const licenseNo = dto.licenseNo.trim().toUpperCase();
+    const [d] = await this.db.select({ licenseNo: drivers.licenseNo }).from(drivers).where(eq(drivers.userId, u.sub));
+    if (d.licenseNo !== licenseNo) {
+      await this.assertNotOnTrip(u.sub);
+      // A new licence must be checked again before the driver can go online.
+      await this.locations.goOffline(u.sub);
+      await this.db.update(drivers).set({ licenseNo, verified: false }).where(eq(drivers.userId, u.sub));
+    }
     return this.profile(u);
   }
 
   @Put('vehicle')
   async vehicle(@CurrentUser() u: AuthUser, @Body() dto: VehicleDto) {
-    const plate = dto.plate.toUpperCase();
-    await this.db.insert(vehicles).values({ ...dto, plate, driverId: u.sub })
-      .onConflictDoUpdate({ target: vehicles.driverId, set: { ...dto, plate } });
-    // A vehicle change needs re-verification before the driver can go online again.
-    await this.db.update(drivers).set({ verified: false }).where(eq(drivers.userId, u.sub));
+    await this.assertNotOnTrip(u.sub);
+    const plate = dto.plate.trim().toUpperCase().replace(/\s+/g, ' ');
+    const fields = { make: dto.make.trim(), model: dto.model.trim(), color: dto.color.trim(), plate, category: dto.category };
+    const [current] = await this.db.select().from(vehicles).where(eq(vehicles.driverId, u.sub));
+    const changed = !current || (Object.keys(fields) as (keyof typeof fields)[]).some((k) => current[k] !== fields[k]);
+    if (changed) {
+      // Go offline first: the live pool is keyed by category, and the new vehicle needs re-verification.
+      await this.locations.goOffline(u.sub);
+      await this.db.insert(vehicles).values({ ...fields, driverId: u.sub })
+        .onConflictDoUpdate({ target: vehicles.driverId, set: fields });
+      await this.db.update(drivers).set({ verified: false }).where(eq(drivers.userId, u.sub));
+    }
     return this.profile(u);
   }
 
   @Post('online')
   async online(@CurrentUser() u: AuthUser, @Body() dto: LocationDto) {
+    if (await this.ledger.driverOverDebtLimit(u.sub)) {
+      const owed = -(await this.ledger.walletBalance(u.sub, 'DRIVER_WALLET'));
+      throw new BadRequestException(`You owe GH₵${(owed / 100).toFixed(2)} in Apex fees. Pay it to go online again.`);
+    }
     const category = await this.locations.goOnline(u.sub);
     await this.locations.update(u.sub, dto);
     return { status: 'ONLINE', category };
@@ -66,6 +95,12 @@ export class DriversController {
   async offline(@CurrentUser() u: AuthUser) {
     await this.locations.goOffline(u.sub);
     return { status: 'OFFLINE' };
+  }
+
+  private async assertNotOnTrip(driverId: string) {
+    const [active] = await this.db.select({ id: trips.id }).from(trips)
+      .where(and(eq(trips.driverId, driverId), inArray(trips.status, ACTIVE_STATUSES)));
+    if (active) throw new BadRequestException('Finish your trip first');
   }
 
   /** REST fallback for location when the socket is down. */
