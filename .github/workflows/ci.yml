@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: apexride
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/apexride
+      REDIS_URL: redis://localhost:6379
+      JWT_SECRET: ci-only-secret-not-used-anywhere-else-0123456789
+      OTP_DEV_ECHO: "true"
+      # Any value turns on the signed-webhook checks; no request ever reaches Paystack.
+      PAYSTACK_SECRET_KEY: sk_test_ci_only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run db:migrate
+      - run: npm run db:seed
+      - name: Unit tests
+        run: npm test
+      - name: Start the API
+        run: |
+          nohup npm start > api.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf localhost:3000/health && exit 0; sleep 2; done
+          cat api.log; exit 1
+      - name: End-to-end checks
+        run: npm run e2e
+      - name: API log
+        if: failure()
+        run: cat api.log
