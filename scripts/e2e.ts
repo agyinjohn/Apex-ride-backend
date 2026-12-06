@@ -536,6 +536,17 @@ async function main() {
   const profile = await call('GET', '/drivers/me', dToken);
   check(profile.data.canGoOnline === true && Array.isArray(profile.data.blockers), 'driver profile says whether they can go online');
 
+  // --- Places search ---
+  const ac = await call('GET', `/places/autocomplete?q=${encodeURIComponent('accra mall')}&lat=${OSU.lat}&lng=${OSU.lng}`, pToken);
+  check(ac.status === 200 && ac.data.results[0]?.title && ac.data.results[0].id, `address search returns suggestions (${ac.data.source})`);
+  const det = await call('GET', `/places/${encodeURIComponent(ac.data.results[0].id)}`, pToken);
+  check(det.status === 200 && typeof det.data.lat === 'number' && det.data.address, 'a suggestion resolves to an address and coordinates');
+  const rev = await call('GET', `/places/reverse?lat=${MAKOLA.lat}&lng=${MAKOLA.lng}`, pToken);
+  check(rev.status === 200 && typeof rev.data.address === 'string', 'a map pin gets a name');
+  const noAuth = await call('GET', '/places/autocomplete?q=osu');
+  const badPt = await call('GET', '/places/reverse?lat=200&lng=0', pToken);
+  check(noAuth.status === 401 && badPt.status === 400, 'address search needs sign-in and valid coordinates');
+
   // --- Driver documents ---
   const docDriver = await login(`+23320${Math.floor(1_000_000 + Math.random() * 8_999_999)}`, 'driver');
   const docMe = await call('GET', '/me', docDriver);

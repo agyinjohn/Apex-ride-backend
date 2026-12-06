@@ -81,6 +81,18 @@ Admins can cancel any trip that is not completed (`POST /admin/trips/:id/cancel`
 | Assigned driver sends no GPS for 3 minutes before pickup | Trip goes back to searching and the driver is taken offline |
 | Driver ends a trip more than 1 km from the drop-off | Flagged in the audit trail with the end position |
 
+### Address search
+
+The passenger app searches addresses through the API, so the Google key never ships in the app:
+
+- `GET /places/autocomplete?q=&lat=&lng=&session=` returns up to 8 suggestions near the passenger.
+- `GET /places/:id?session=` returns the address and coordinates of the one they pick.
+- `GET /places/reverse?lat=&lng=` names a point dropped on the map.
+
+With `GOOGLE_MAPS_API_KEY` set, these use Google Places API (New), limited to Ghana and biased to the passenger's location, and Geocoding for map pins. Enable both APIs on the key and restrict it to them. The app sends one session token per search, so Google bills a search and the pick that ends it as one session. Results are cached in Redis: suggestions for a day, place coordinates for 30 days, pin names for a week. Each user can make 90 searches a minute.
+
+Without a key, or if Google fails, search uses a built-in list of about 60 well-known places in Accra, Tema, Kumasi, Takoradi and Cape Coast (`src/maps/ghana-places.ts`), and the app falls back to its own short list when it is offline.
+
 ### Pricing
 
 `fare = max(minimum, base + perKm x km + perMinute x min) x surge + bookingFee`, rounded up to a whole cedi.
@@ -246,6 +258,7 @@ In development without these settings, `checkoutUrl` is `null` and the apps offe
 |---|---|---|
 | POST | `/auth/otp/request`, `/auth/otp/verify` | public |
 | GET/PATCH | `/me`, `/me/places`, `/me/recent-destinations` | any |
+| GET | `/places/autocomplete`, `/places/reverse`, `/places/:id` | any signed-in user (address search) |
 | POST | `/quotes` | passenger |
 | POST | `/trips` | passenger |
 | GET | `/trips/active`, `/trips?serviceType&from&to&before`, `/trips/:id` | passenger, driver |
